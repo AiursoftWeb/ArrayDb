@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.ExceptionServices;
 using Aiursoft.ArrayDb.Consts;
 using Aiursoft.ArrayDb.ObjectBucket.Abstractions.Interfaces;
 using Aiursoft.ArrayDb.ObjectBucket.Abstractions.Models;
@@ -15,6 +16,10 @@ public class BufferedDynamicObjectBucket(
 {
     private Task _engine = Task.CompletedTask;
     private Task _coolDownEngine = Task.CompletedTask;
+    private bool _isWriting;
+    private bool _isCoolingDown;
+    private ExceptionDispatchInfo? _lastBackgroundException;
+    private int _disposed;
     private readonly ReaderWriterLockSlim _bufferLock = new();
     private readonly object _bufferWriteSwapLock = new();
     private readonly object _engineStatusSwitchLock = new();
@@ -61,68 +66,112 @@ public class BufferedDynamicObjectBucket(
             return;
         }
 
-        if (!IsCold)
-        {
-            return;
-        }
-
         lock (_engineStatusSwitchLock)
         {
-            if (!IsCold)
+            if (_isWriting || _isCoolingDown)
             {
                 return;
             }
 
+            _isWriting = true;
             _engine = Task.Run(WriteBuffered);
         }
     }
 
-    public bool IsCold => _engine.IsCompleted && _coolDownEngine.IsCompleted;
+    public bool IsCold
+    {
+        get
+        {
+            lock (_engineStatusSwitchLock)
+            {
+                return !_isWriting && !_isCoolingDown;
+            }
+        }
+    }
+
     public bool IsHot => !IsCold;
+
+    public Exception? LastWriteException
+    {
+        get
+        {
+            lock (_engineStatusSwitchLock)
+            {
+                return _lastBackgroundException?.SourceException;
+            }
+        }
+    }
 
     private void WriteBuffered()
     {
-        _bufferLock.EnterWriteLock();
         try
         {
-            ConcurrentQueue<BucketItem> bufferToPersist;
-            lock (_bufferWriteSwapLock)
+            _bufferLock.EnterWriteLock();
+            try
             {
-                bufferToPersist = _activeBuffer;
-                _activeBuffer = _secondaryBuffer;
-                _secondaryBuffer = new ConcurrentQueue<BucketItem>();
+                ConcurrentQueue<BucketItem> bufferToPersist;
+                lock (_bufferWriteSwapLock)
+                {
+                    bufferToPersist = _activeBuffer;
+                    _activeBuffer = _secondaryBuffer;
+                    _secondaryBuffer = new ConcurrentQueue<BucketItem>();
+                }
+
+                var dataToWrite = bufferToPersist.ToArray();
+
+                bufferToPersist.Clear();
+
+                if (dataToWrite.Length > 0)
+                {
+                    Interlocked.Add(ref ActualWriteItemsCount, dataToWrite.Length);
+                    Interlocked.Increment(ref ActualWriteTimesCount);
+
+                    innerBucket.Add(dataToWrite);
+                }
+            }
+            finally
+            {
+                _bufferLock.ExitWriteLock();
+            }
+        }
+        catch (Exception ex)
+        {
+            lock (_engineStatusSwitchLock)
+            {
+                _lastBackgroundException = ExceptionDispatchInfo.Capture(ex);
+                _isWriting = false;
             }
 
-            var dataToWrite = bufferToPersist.ToArray();
-
-            bufferToPersist.Clear();
-
-            Interlocked.Add(ref ActualWriteItemsCount, dataToWrite.Length);
-            Interlocked.Increment(ref ActualWriteTimesCount);
-
-            innerBucket.Add(dataToWrite);
-        }
-        finally
-        {
-            _bufferLock.ExitWriteLock();
+            throw;
         }
 
-        if (!_activeBuffer.IsEmpty)
+        lock (_engineStatusSwitchLock)
         {
-            _coolDownEngine = Task.Run(async () =>
+            if (!_activeBuffer.IsEmpty)
             {
-                var sleepTime = TimeExtensions.CalculateSleepTime(
-                    maxSleepMilliSecondsWhenCold,
-                    stopSleepingWhenWriteBufferItemsMoreThan,
-                    _activeBuffer.Count);
-                await Task.Delay(sleepTime);
+                _isWriting = false;
+                _isCoolingDown = true;
+                _coolDownEngine = Task.Run(async () =>
+                {
+                    var sleepTime = TimeExtensions.CalculateSleepTime(
+                        maxSleepMilliSecondsWhenCold,
+                        stopSleepingWhenWriteBufferItemsMoreThan,
+                        _activeBuffer.Count);
+                    await Task.Delay(sleepTime);
 
-                _engine = Task.Run(WriteBuffered);
-            });
-        }
-        else
-        {
-            Interlocked.Increment(ref CoolDownEventsCount);
+                    lock (_engineStatusSwitchLock)
+                    {
+                        _isCoolingDown = false;
+                        _isWriting = true;
+                        _engine = Task.Run(WriteBuffered);
+                    }
+                });
+            }
+            else
+            {
+                _isWriting = false;
+                Interlocked.Increment(ref CoolDownEventsCount);
+            }
         }
     }
 
@@ -226,9 +275,55 @@ Underlying dynamic object bucket statistics:
 
     public async Task SyncAsync()
     {
-        await _engine;
-        await _coolDownEngine;
-        await _engine;
+        while (true)
+        {
+            Task engineTask;
+            Task coolDownTask;
+            lock (_engineStatusSwitchLock)
+            {
+                engineTask = _engine;
+                coolDownTask = _coolDownEngine;
+            }
+
+            await engineTask;
+            await coolDownTask;
+
+            lock (_engineStatusSwitchLock)
+            {
+                if (_lastBackgroundException != null)
+                {
+                    _lastBackgroundException.Throw();
+                }
+
+                if (!_isWriting && !_isCoolingDown && _activeBuffer.IsEmpty)
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await SyncAsync();
+        }
+        finally
+        {
+            await innerBucket.DisposeAsync();
+            _bufferLock.Dispose();
+        }
+    }
+
+    public void Dispose()
+    {
+        DisposeAsync().AsTask().GetAwaiter().GetResult();
     }
 
     public int BufferedItemsCount

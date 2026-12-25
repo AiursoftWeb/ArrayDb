@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.ExceptionServices;
 using Aiursoft.ArrayDb.Consts;
 using Aiursoft.ArrayDb.ObjectBucket.Abstractions.Interfaces;
 using Aiursoft.ArrayDb.WriteBuffer.Core;
@@ -19,6 +20,10 @@ public class BufferedObjectBuckets<T>(
 {
     private Task _engine = Task.CompletedTask;
     private Task _coolDownEngine = Task.CompletedTask;
+    private bool _isWriting;
+    private bool _isCoolingDown;
+    private ExceptionDispatchInfo? _lastBackgroundException;
+    private int _disposed;
     private readonly ReaderWriterLockSlim _bufferLock = new();
 
     /// <summary>
@@ -34,8 +39,29 @@ public class BufferedObjectBuckets<T>(
     private ConcurrentQueue<T> _activeBuffer = new();
     private ConcurrentQueue<T> _secondaryBuffer = new();
 
-    public bool IsCold => _engine.IsCompleted && _coolDownEngine.IsCompleted;
+    public bool IsCold
+    {
+        get
+        {
+            lock (_engineStatusSwitchLock)
+            {
+                return !_isWriting && !_isCoolingDown;
+            }
+        }
+    }
+
     public bool IsHot => !IsCold;
+
+    public Exception? LastWriteException
+    {
+        get
+        {
+            lock (_engineStatusSwitchLock)
+            {
+                return _lastBackgroundException?.SourceException;
+            }
+        }
+    }
 
     public int Count
     {
@@ -123,103 +149,125 @@ Underlying object bucket statistics:
             return;
         }
 
-        // Get the engine status in advanced to avoid lock contention.
-        if (!IsCold)
-        {
-            // Most of the cases in a high-frequency environment, the engine is still running.
-            return;
-        }
-
-        // Engine might be sleeping. Wake it up.
+        // Wake the write engine under the status lock to prevent lost wakeups.
         lock (_engineStatusSwitchLock)
         {
-            // Avoid multiple threads to wake up the engine at the same time.
-            if (!IsCold)
+            if (_isWriting || _isCoolingDown)
             {
                 return;
             }
 
+            _isWriting = true;
             _engine = Task.Run(WriteBuffered);
         }
     }
 
-    private void WriteBuffered() // We can ensure this method is only called by the engine and never be executed by multiple threads at the same time.
+    private void WriteBuffered() // Only executed by one background worker at a time.
     {
-        _bufferLock.EnterWriteLock(); // Get the buffer in a thread-safe way.
         try
         {
-            ConcurrentQueue<T> bufferToPersist;
-            lock (_bufferWriteSwapLock)
+            _bufferLock.EnterWriteLock(); // Get the buffer in a thread-safe way.
+            try
             {
-                // Swap active and secondary buffers
-                bufferToPersist = _activeBuffer;
-                _activeBuffer = _secondaryBuffer;
-                _secondaryBuffer = new ConcurrentQueue<T>();
+                ConcurrentQueue<T> bufferToPersist;
+                lock (_bufferWriteSwapLock)
+                {
+                    // Swap active and secondary buffers
+                    bufferToPersist = _activeBuffer;
+                    _activeBuffer = _secondaryBuffer;
+                    _secondaryBuffer = new ConcurrentQueue<T>();
+                }
+
+                var dataToWrite = bufferToPersist.ToArray();
+
+                // Release the buffer to avoid memory leak.
+                bufferToPersist.Clear();
+
+                if (dataToWrite.Length > 0)
+                {
+                    // Update statistics
+                    Interlocked.Add(ref ActualWriteItemsCount, dataToWrite.Length);
+                    Interlocked.Increment(ref ActualWriteTimesCount);
+
+                    // Process the buffer to persist
+                    innerBucket.Add(dataToWrite);
+                }
+            }
+            finally
+            {
+                _bufferLock.ExitWriteLock();
+            }
+        }
+        catch (Exception ex)
+        {
+            lock (_engineStatusSwitchLock)
+            {
+                _lastBackgroundException = ExceptionDispatchInfo.Capture(ex);
+                _isWriting = false;
             }
 
-            var dataToWrite = bufferToPersist.ToArray();
-
-            // Release the buffer to avoid memory leak.
-            bufferToPersist.Clear();
-
-            // Update statistics
-            Interlocked.Add(ref ActualWriteItemsCount, dataToWrite.Length);
-            Interlocked.Increment(ref ActualWriteTimesCount);
-
-            // Process the buffer to persist
-            innerBucket.Add(dataToWrite);
-        }
-        finally
-        {
-            _bufferLock.ExitWriteLock();
+            throw;
         }
 
-        // While we are writing, new data may be added to the buffer. If so, we need to write it too.
-        if (!_activeBuffer.IsEmpty)
+        // Transition engine state under _engineStatusSwitchLock so concurrent Add() calls cannot miss a wakeup.
+        lock (_engineStatusSwitchLock)
         {
-            // Restart the engine to write the new added data.
-            // Before engine quits, it wakes up cool down engine to ensure the engine will be restarted.
-            // Before cool down quits, it wakes up the engine to ensure the engine will be restarted.
-            // So if one of the two tasks is running, the engine will be restarted. And this buffer is in a hot state.
-            // In a hot state, you don't have to start the engine again.
-            _coolDownEngine = Task.Run(async () =>
+            if (!_activeBuffer.IsEmpty)
             {
-                // Slow down a little bit to wait for more data to come.
-                // If we persist too fast, and the buffer is almost empty, frequent write will cause data fragmentation.
-                // If we persist too slow, and a lot of new data has been added to the buffer, and the engine wasted time in sleeping.
-                // So the time to sleep is calculated by the number of items in the buffer.
-                var sleepTime = TimeExtensions.CalculateSleepTime(
-                    maxSleepMilliSecondsWhenCold,
-                    stopSleepingWhenWriteBufferItemsMoreThan,
-                    _activeBuffer.Count);
-                await Task.Delay(sleepTime);
+                _isWriting = false;
+                _isCoolingDown = true;
+                _coolDownEngine = Task.Run(async () =>
+                {
+                    var sleepTime = TimeExtensions.CalculateSleepTime(
+                        maxSleepMilliSecondsWhenCold,
+                        stopSleepingWhenWriteBufferItemsMoreThan,
+                        _activeBuffer.Count);
+                    await Task.Delay(sleepTime);
 
-                // Wake up the engine to write the new added data.
-                _engine = Task.Run(WriteBuffered);
-            });
-        }
-        else
-        {
-            Interlocked.Increment(ref CoolDownEventsCount);
+                    lock (_engineStatusSwitchLock)
+                    {
+                        _isCoolingDown = false;
+                        _isWriting = true;
+                        _engine = Task.Run(WriteBuffered);
+                    }
+                });
+            }
+            else
+            {
+                _isWriting = false;
+                Interlocked.Increment(ref CoolDownEventsCount);
+            }
         }
     }
 
     public async Task SyncAsync()
     {
-        // Case 1:
-        // Engine is working. However, the buffer may still have data that after this phase, the data is still not written.
-        // Wait two rounds of engine to finish to ensure all data is written.
-        // Cool down engine will ensure restart the engine to write the remaining data.
-        // Wait for the engine to finish.
+        while (true)
+        {
+            Task engineTask;
+            Task coolDownTask;
+            lock (_engineStatusSwitchLock)
+            {
+                engineTask = _engine;
+                coolDownTask = _coolDownEngine;
+            }
 
-        // Case 2:
-        // The engine is not working. In this case, it might be in the cool down phase.
-        // The first wait is just await a completed task.
-        // Cool down engine will ensure restart the engine to write the remaining data.
-        // Then wait for the engine to finish.
-        await _engine;
-        await _coolDownEngine;
-        await _engine;
+            await engineTask;
+            await coolDownTask;
+
+            lock (_engineStatusSwitchLock)
+            {
+                if (_lastBackgroundException != null)
+                {
+                    _lastBackgroundException.Throw();
+                }
+
+                if (!_isWriting && !_isCoolingDown && _activeBuffer.IsEmpty)
+                {
+                    break;
+                }
+            }
+        }
     }
 
     public T Read(int index)
@@ -313,5 +361,28 @@ Underlying object bucket statistics:
         await innerBucket.DeleteAsync();
         _activeBuffer.Clear();
         _secondaryBuffer.Clear();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await SyncAsync();
+        }
+        finally
+        {
+            await innerBucket.DisposeAsync();
+            _bufferLock.Dispose();
+        }
+    }
+
+    public void Dispose()
+    {
+        DisposeAsync().AsTask().GetAwaiter().GetResult();
     }
 }

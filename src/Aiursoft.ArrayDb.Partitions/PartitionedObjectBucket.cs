@@ -6,10 +6,33 @@ using Aiursoft.ArrayDb.WriteBuffer;
 
 namespace Aiursoft.ArrayDb.Partitions;
 
-public class PartitionedObjectBucket<T, TK> where T : PartitionedBucketEntity<TK>, new() where TK : notnull
+public class PartitionedObjectBucket<T, TK> : IAsyncDisposable, IDisposable
+    where T : PartitionedBucketEntity<TK>, new()
+    where TK : notnull
 {
-    private Dictionary<TK, IObjectBucket<T>> Partitions { get; } = new();
-    
+    private sealed class OpenPartitionEntry(TK partitionId, IObjectBucket<T> bucket)
+    {
+        public TK PartitionId { get; } = partitionId;
+        public IObjectBucket<T> Bucket { get; } = bucket;
+        public int ActiveOperations;
+    }
+
+    private readonly struct PartitionLease(PartitionedObjectBucket<T, TK> owner, OpenPartitionEntry entry) : IDisposable
+    {
+        public TK PartitionId => entry.PartitionId;
+        public IObjectBucket<T> Bucket => entry.Bucket;
+
+        public void Dispose()
+        {
+            owner.ReleasePartition(entry);
+        }
+    }
+
+    private readonly HashSet<TK> _knownPartitions = new();
+    private readonly Dictionary<TK, LinkedListNode<OpenPartitionEntry>> _openPartitions = new();
+    private readonly LinkedList<OpenPartitionEntry> _lruList = new();
+    private readonly Dictionary<TK, Task> _closingPartitions = new();
+
     private readonly object _partitionsLock = new();
     private readonly string _databaseName;
     private readonly string _databaseDirectory;
@@ -19,6 +42,8 @@ public class PartitionedObjectBucket<T, TK> where T : PartitionedBucketEntity<TK
     private readonly int _hotCacheItems;
     private readonly int _maxSleepMilliSecondsWhenCold;
     private readonly int _writeBufferStopSleepingWhenWriteBufferItemsMoreThan;
+    private readonly int _maxOpenPartitions;
+    private int _disposed;
 
     public PartitionedObjectBucket(string databaseName,
         string databaseDirectory,
@@ -27,7 +52,8 @@ public class PartitionedObjectBucket<T, TK> where T : PartitionedBucketEntity<TK
         int maxCachedPagesCount = Consts.Consts.MaxReadCachedPagesCount,
         int hotCacheItems = Consts.Consts.ReadCacheHotCacheItems,
         int maxSleepMilliSecondsWhenCold = Consts.Consts.MaxSleepMilliSecondsWhenCold,
-        int writeBufferStopSleepingWhenWriteBufferItemsMoreThan = Consts.Consts.WriteBufferStopSleepingWhenWriteBufferItemsMoreThan)
+        int writeBufferStopSleepingWhenWriteBufferItemsMoreThan = Consts.Consts.WriteBufferStopSleepingWhenWriteBufferItemsMoreThan,
+        int maxOpenPartitions = Consts.Consts.DefaultMaxOpenPartitions)
     {
         _databaseName = databaseName;
         _databaseDirectory = databaseDirectory;
@@ -37,110 +63,295 @@ public class PartitionedObjectBucket<T, TK> where T : PartitionedBucketEntity<TK
         _hotCacheItems = hotCacheItems;
         _maxSleepMilliSecondsWhenCold = maxSleepMilliSecondsWhenCold;
         _writeBufferStopSleepingWhenWriteBufferItemsMoreThan = writeBufferStopSleepingWhenWriteBufferItemsMoreThan;
-        
-        // Init partitions based on existing files
-        var files = Directory.GetFiles(databaseDirectory);
-        foreach (var file in files)
+        _maxOpenPartitions = maxOpenPartitions;
+
+        // Discover existing partitions lazily by filename without opening file handles.
+        if (Directory.Exists(databaseDirectory))
         {
-            var fileName = Path.GetFileName(file);
-            if (fileName.StartsWith(databaseName) && fileName.EndsWith("_structure.dat"))
+            var prefix = $"{databaseName}_";
+            const string suffix = "_structure.dat";
+            var files = Directory.GetFiles(databaseDirectory);
+            foreach (var file in files)
             {
-                var partitionId = fileName.Substring(databaseName.Length + 1, fileName.Length - databaseName.Length - 1 - "_structure.dat".Length);
-                var partitionIdTk = (TK)Convert.ChangeType(partitionId, typeof(TK));
-                Partitions[partitionIdTk] = new BufferedObjectBuckets<T>(
-                    new ObjectBucket<T>(
-                        file,
-                        Path.Combine(databaseDirectory, $"{databaseName}_{partitionId}_string.dat"),
-                        initialSizeIfNotExists,
-                        cachePageSize,
-                        maxCachedPagesCount,
-                        hotCacheItems),
-                    maxSleepMilliSecondsWhenCold,
-                    writeBufferStopSleepingWhenWriteBufferItemsMoreThan);
+                var fileName = Path.GetFileName(file);
+                if (fileName.StartsWith(prefix, StringComparison.Ordinal) &&
+                    fileName.EndsWith(suffix, StringComparison.Ordinal) &&
+                    fileName.Length > prefix.Length + suffix.Length)
+                {
+                    var partitionId = fileName.Substring(prefix.Length, fileName.Length - prefix.Length - suffix.Length);
+                    var partitionIdTk = (TK)Convert.ChangeType(partitionId, typeof(TK));
+                    _knownPartitions.Add(partitionIdTk);
+                }
             }
         }
     }
 
-    public int PartitionsCount => Partitions.Count;
+    public int PartitionsCount
+    {
+        get
+        {
+            lock (_partitionsLock)
+            {
+                return _knownPartitions.Count;
+            }
+        }
+    }
+
+    public int OpenPartitionsCount
+    {
+        get
+        {
+            lock (_partitionsLock)
+            {
+                return _openPartitions.Count;
+            }
+        }
+    }
 
     public string OutputStatistics()
     {
-        var selfReport = $@"
-Partitioned object buket with item type {typeof(T).Name} and partition key {typeof(TK).Name} statistics:
-
-* Current partitions count: {Partitions.Count}
-
-";
-        foreach (var partition in Partitions)
+        List<PartitionLease> leases;
+        int totalKnownCount;
+        lock (_partitionsLock)
         {
-            selfReport += "Partition " + partition.Key + " statistics:\n";
-            selfReport += partition.Value.OutputStatistics().AppendTabsEachLineHead() + "\n";
+            totalKnownCount = _knownPartitions.Count;
+            leases = new List<PartitionLease>(_openPartitions.Count);
+            foreach (var node in _openPartitions.Values)
+            {
+                node.Value.ActiveOperations++;
+                leases.Add(new PartitionLease(this, node.Value));
+            }
         }
 
-        return selfReport;
+        try
+        {
+            var selfReport = $@"
+Partitioned object buket with item type {typeof(T).Name} and partition key {typeof(TK).Name} statistics:
+
+* Current partitions count: {totalKnownCount}
+* Currently open partitions count: {leases.Count}
+
+";
+            foreach (var lease in leases)
+            {
+                selfReport += "Partition " + lease.PartitionId + " statistics:\n";
+                selfReport += lease.Bucket.OutputStatistics().AppendTabsEachLineHead() + "\n";
+            }
+
+            return selfReport;
+        }
+        finally
+        {
+            foreach (var lease in leases)
+            {
+                lease.Dispose();
+            }
+        }
     }
 
     // ReSharper disable once MemberCanBePrivate.Global
     public IObjectBucket<T> GetPartitionById(TK partitionId)
     {
+        var entry = GetOrOpenPartitionEntry(partitionId, incrementActive: false);
+        return entry.Bucket;
+    }
+
+    private PartitionLease AcquirePartition(TK partitionId)
+    {
+        var entry = GetOrOpenPartitionEntry(partitionId, incrementActive: true);
+        return new PartitionLease(this, entry);
+    }
+
+    private void ReleasePartition(OpenPartitionEntry entry)
+    {
+        List<(TK Key, IObjectBucket<T> Bucket, TaskCompletionSource Tcs)>? evicted = null;
         lock (_partitionsLock)
         {
-            if (Partitions.TryGetValue(partitionId, out var partition))
+            entry.ActiveOperations--;
+            if (_maxOpenPartitions > 0 && _openPartitions.Count > _maxOpenPartitions)
             {
-                return partition;
+                evicted = DetachIdlePartitionsLocked(excludeKey: default, hasExcludeKey: false);
+            }
+        }
+
+        CloseEvictedPartitions(evicted);
+    }
+
+    private OpenPartitionEntry GetOrOpenPartitionEntry(TK partitionId, bool incrementActive)
+    {
+        while (true)
+        {
+            Task? closingTask;
+            OpenPartitionEntry? entry = null;
+            List<(TK Key, IObjectBucket<T> Bucket, TaskCompletionSource Tcs)>? evicted = null;
+
+            lock (_partitionsLock)
+            {
+                ObjectDisposedException.ThrowIf(_disposed != 0, this);
+
+                if (_closingPartitions.TryGetValue(partitionId, out closingTask))
+                {
+                    // Wait outside the lock for the partition's file handles to finish closing.
+                }
+                else if (_openPartitions.TryGetValue(partitionId, out var existingNode))
+                {
+                    _lruList.Remove(existingNode);
+                    _lruList.AddLast(existingNode);
+                    entry = existingNode.Value;
+                    if (incrementActive)
+                    {
+                        entry.ActiveOperations++;
+                    }
+                }
+                else
+                {
+                    var structureFilePath = GetStructureFilePath(partitionId);
+                    var stringFilePath = GetStringFilePath(partitionId);
+                    var bucket = new BufferedObjectBuckets<T>(
+                        new ObjectBucket<T>(
+                            structureFilePath,
+                            stringFilePath,
+                            _initialSizeIfNotExists,
+                            _cachePageSize,
+                            _maxCachedPagesCount,
+                            _hotCacheItems),
+                        _maxSleepMilliSecondsWhenCold,
+                        _writeBufferStopSleepingWhenWriteBufferItemsMoreThan);
+
+                    entry = new OpenPartitionEntry(partitionId, bucket);
+                    if (incrementActive)
+                    {
+                        entry.ActiveOperations++;
+                    }
+
+                    var node = _lruList.AddLast(entry);
+                    _openPartitions[partitionId] = node;
+                    _knownPartitions.Add(partitionId);
+
+                    if (_maxOpenPartitions > 0 && _openPartitions.Count > _maxOpenPartitions)
+                    {
+                        evicted = DetachIdlePartitionsLocked(excludeKey: partitionId, hasExcludeKey: true);
+                    }
+                }
             }
 
-            var structureFilePath = Path.Combine(_databaseDirectory, $"{_databaseName}_{partitionId}_structure.dat");
-            var stringFilePath = Path.Combine(_databaseDirectory, $"{_databaseName}_{partitionId}_string.dat");
-            Partitions[partitionId] = new BufferedObjectBuckets<T>(
-                new ObjectBucket<T>(
-                    structureFilePath,
-                    stringFilePath,
-                    _initialSizeIfNotExists,
-                    _cachePageSize,
-                    _maxCachedPagesCount,
-                    _hotCacheItems),
-                _maxSleepMilliSecondsWhenCold,
-                _writeBufferStopSleepingWhenWriteBufferItemsMoreThan);
+            if (closingTask != null)
+            {
+                closingTask.GetAwaiter().GetResult();
+                continue;
+            }
 
-            return Partitions[partitionId];
+            CloseEvictedPartitions(evicted);
+            return entry!;
         }
     }
+
+    // Caller must hold _partitionsLock.
+    private List<(TK Key, IObjectBucket<T> Bucket, TaskCompletionSource Tcs)>? DetachIdlePartitionsLocked(
+        TK? excludeKey,
+        bool hasExcludeKey)
+    {
+        List<(TK Key, IObjectBucket<T> Bucket, TaskCompletionSource Tcs)>? toClose = null;
+        var current = _lruList.First;
+        while (current != null && _openPartitions.Count > _maxOpenPartitions)
+        {
+            var next = current.Next;
+            var candidate = current.Value;
+            var isExcluded = hasExcludeKey && EqualityComparer<TK>.Default.Equals(candidate.PartitionId, excludeKey!);
+
+            if (!isExcluded && candidate.ActiveOperations == 0)
+            {
+                _lruList.Remove(current);
+                _openPartitions.Remove(candidate.PartitionId);
+                var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _closingPartitions[candidate.PartitionId] = tcs.Task;
+                toClose ??= [];
+                toClose.Add((candidate.PartitionId, candidate.Bucket, tcs));
+            }
+
+            current = next;
+        }
+
+        return toClose;
+    }
+
+    private void CloseEvictedPartitions(List<(TK Key, IObjectBucket<T> Bucket, TaskCompletionSource Tcs)>? evicted)
+    {
+        if (evicted == null || evicted.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var (key, bucket, tcs) in evicted)
+        {
+            try
+            {
+                bucket.Dispose();
+            }
+            finally
+            {
+                lock (_partitionsLock)
+                {
+                    _closingPartitions.Remove(key);
+                }
+
+                tcs.TrySetResult();
+            }
+        }
+    }
+
+    private string GetStructureFilePath(TK partitionId) =>
+        Path.Combine(_databaseDirectory, $"{_databaseName}_{partitionId}_structure.dat");
+
+    private string GetStringFilePath(TK partitionId) =>
+        Path.Combine(_databaseDirectory, $"{_databaseName}_{partitionId}_string.dat");
 
     public void Add(params T[] objs)
     {
         var objsByPartition = objs.GroupBy(x => x.PartitionId);
-        Parallel.ForEach(objsByPartition,
-            partition => { GetPartitionById(partition.Key).Add(partition.ToArray()); });
+        Parallel.ForEach(objsByPartition, partition =>
+        {
+            using var lease = AcquirePartition(partition.Key);
+            lease.Bucket.Add(partition.ToArray());
+        });
     }
 
     public T Read(TK partitionKey, int index)
     {
-        var item = GetPartitionById(partitionKey).Read(index);
+        using var lease = AcquirePartition(partitionKey);
+        var item = lease.Bucket.Read(index);
         item.PartitionId = partitionKey;
         return item;
     }
 
     public T[] ReadBulk(TK partitionKey, int indexFrom, int count)
     {
-        var result = GetPartitionById(partitionKey).ReadBulk(indexFrom, count);
+        using var lease = AcquirePartition(partitionKey);
+        var result = lease.Bucket.ReadBulk(indexFrom, count);
         foreach (var item in result)
         {
             item.PartitionId = partitionKey;
         }
+
         return result;
     }
 
     public T[] ReadAll()
     {
-        var results = new ConcurrentBag<T>();
-        Parallel.ForEach(Partitions, partition =>
+        TK[] keysSnapshot;
+        lock (_partitionsLock)
         {
-            var partitionResults =
-                partition.Value.ReadBulk(0, partition.Value.Count);
+            keysSnapshot = _knownPartitions.ToArray();
+        }
+
+        var results = new ConcurrentBag<T>();
+        Parallel.ForEach(keysSnapshot, key =>
+        {
+            using var lease = AcquirePartition(key);
+            var partitionResults = lease.Bucket.ReadBulk(0, lease.Bucket.Count);
             foreach (var result in partitionResults)
             {
-                result.PartitionId = partition.Key;
+                result.PartitionId = key;
                 results.Add(result);
             }
         });
@@ -149,55 +360,180 @@ Partitioned object buket with item type {typeof(T).Name} and partition key {type
 
     public int Count()
     {
-        var totalItemsCount = 0;
-        foreach (var partition in Partitions)
+        TK[] keysSnapshot;
+        lock (_partitionsLock)
         {
-            totalItemsCount += partition.Value.Count;
+            keysSnapshot = _knownPartitions.ToArray();
         }
+
+        var totalItemsCount = 0;
+        foreach (var key in keysSnapshot)
+        {
+            using var lease = AcquirePartition(key);
+            totalItemsCount += lease.Bucket.Count;
+        }
+
         return totalItemsCount;
     }
-    
+
     public int Count(TK partitionKey)
     {
-        return GetPartitionById(partitionKey).Count;
-    }
-    
-    public async Task DeletePartitionAsync(TK partitionKey)
-    {
-        if (Partitions.TryGetValue(partitionKey, out var partition))
-        {
-            await partition.DeleteAsync();
-            Partitions.Remove(partitionKey);
-        }
-        else
-        {
-            throw new InvalidOperationException($"Partition {partitionKey} not found!");
-        }
-    }
-    
-    public IEnumerable<T> AsEnumerable(TK partitionKey, int bufferedReadPageSize = Consts.Consts.AsEnumerablePageSize)
-    {
-        return GetPartitionById(partitionKey).AsEnumerable(bufferedReadPageSize)
-            .Select(item =>
-            {
-                item.PartitionId = partitionKey;
-                return item;
-            });
-    }
-    
-    public IEnumerable<T> AsReverseEnumerable(TK partitionKey, int bufferedReadPageSize = Consts.Consts.AsEnumerablePageSize)
-    {
-        return GetPartitionById(partitionKey).AsReverseEnumerable(bufferedReadPageSize)
-            .Select(item =>
-            {
-                item.PartitionId = partitionKey;
-                return item;
-            });
+        using var lease = AcquirePartition(partitionKey);
+        return lease.Bucket.Count;
     }
 
-    public Task SyncAsync()
+    public async Task DeletePartitionAsync(TK partitionKey)
     {
-        var allSyncTasks = Partitions.Select(partition => partition.Value.SyncAsync()).ToArray();
-        return Task.WhenAll(allSyncTasks);
+        IObjectBucket<T>? openBucket = null;
+        TaskCompletionSource? tcs = null;
+
+        while (true)
+        {
+            Task? closingTask;
+            lock (_partitionsLock)
+            {
+                if (_closingPartitions.TryGetValue(partitionKey, out closingTask))
+                {
+                    // Wait outside lock for ongoing eviction to finish before deleting files.
+                }
+                else if (!_knownPartitions.Contains(partitionKey))
+                {
+                    throw new InvalidOperationException($"Partition {partitionKey} not found!");
+                }
+                else
+                {
+                    _knownPartitions.Remove(partitionKey);
+                    if (_openPartitions.TryGetValue(partitionKey, out var node))
+                    {
+                        _lruList.Remove(node);
+                        _openPartitions.Remove(partitionKey);
+                        openBucket = node.Value.Bucket;
+                    }
+
+                    tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _closingPartitions[partitionKey] = tcs.Task;
+                }
+            }
+
+            if (closingTask != null)
+            {
+                await closingTask;
+                continue;
+            }
+
+            break;
+        }
+
+        try
+        {
+            if (openBucket != null)
+            {
+                await openBucket.DeleteAsync();
+                await openBucket.DisposeAsync();
+            }
+            else
+            {
+                var structureFilePath = GetStructureFilePath(partitionKey);
+                var stringFilePath = GetStringFilePath(partitionKey);
+                if (File.Exists(structureFilePath))
+                {
+                    File.Delete(structureFilePath);
+                }
+
+                if (File.Exists(stringFilePath))
+                {
+                    File.Delete(stringFilePath);
+                }
+            }
+        }
+        finally
+        {
+            lock (_partitionsLock)
+            {
+                _closingPartitions.Remove(partitionKey);
+            }
+
+            tcs?.TrySetResult();
+        }
+    }
+
+    public IEnumerable<T> AsEnumerable(TK partitionKey, int bufferedReadPageSize = Consts.Consts.AsEnumerablePageSize)
+    {
+        using var lease = AcquirePartition(partitionKey);
+        foreach (var item in lease.Bucket.AsEnumerable(bufferedReadPageSize))
+        {
+            item.PartitionId = partitionKey;
+            yield return item;
+        }
+    }
+
+    public IEnumerable<T> AsReverseEnumerable(TK partitionKey, int bufferedReadPageSize = Consts.Consts.AsEnumerablePageSize)
+    {
+        using var lease = AcquirePartition(partitionKey);
+        foreach (var item in lease.Bucket.AsReverseEnumerable(bufferedReadPageSize))
+        {
+            item.PartitionId = partitionKey;
+            yield return item;
+        }
+    }
+
+    public async Task SyncAsync()
+    {
+        List<PartitionLease> leases;
+        lock (_partitionsLock)
+        {
+            leases = new List<PartitionLease>(_openPartitions.Count);
+            foreach (var node in _openPartitions.Values)
+            {
+                node.Value.ActiveOperations++;
+                leases.Add(new PartitionLease(this, node.Value));
+            }
+        }
+
+        try
+        {
+            var allSyncTasks = leases.Select(lease => lease.Bucket.SyncAsync()).ToArray();
+            await Task.WhenAll(allSyncTasks);
+        }
+        finally
+        {
+            foreach (var lease in leases)
+            {
+                lease.Dispose();
+            }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        Task[] closingTasks;
+        List<IObjectBucket<T>> openBuckets;
+        lock (_partitionsLock)
+        {
+            closingTasks = _closingPartitions.Values.ToArray();
+            openBuckets = _openPartitions.Values.Select(node => node.Value.Bucket).ToList();
+            _openPartitions.Clear();
+            _lruList.Clear();
+        }
+
+        if (closingTasks.Length > 0)
+        {
+            await Task.WhenAll(closingTasks);
+        }
+
+        if (openBuckets.Count > 0)
+        {
+            await Task.WhenAll(openBuckets.Select(bucket => bucket.DisposeAsync().AsTask()));
+        }
+    }
+
+    public void Dispose()
+    {
+        DisposeAsync().AsTask().GetAwaiter().GetResult();
     }
 }

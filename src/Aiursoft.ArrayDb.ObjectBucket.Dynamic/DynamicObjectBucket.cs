@@ -560,4 +560,16 @@ Underlying string repository statistics:
         // You don't need to sync the string repository, because the string repository is always in sync with the structure file.
         return Task.CompletedTask;
     }
+
+    public void Dispose()
+    {
+        StructureFileAccess.Dispose();
+        StringRepository.Dispose();
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        Dispose();
+        return ValueTask.CompletedTask;
+    }
 }

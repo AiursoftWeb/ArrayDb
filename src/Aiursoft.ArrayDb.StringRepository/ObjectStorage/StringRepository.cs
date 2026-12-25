@@ -11,7 +11,7 @@ namespace Aiursoft.ArrayDb.StringRepository.ObjectStorage;
 /// StringRepository is a class designed to handle the storage and retrieval of string data within a specified file.
 /// It manages the strings' offsets in the file and provides methods to save new strings and retrieve existing ones.
 /// </summary>
-public class StringRepository
+public class StringRepository : IDisposable
 {
     // Save the offset.
     public long FileEndOffset;
@@ -149,5 +149,10 @@ Underlying cached file access service statistics:
     public async Task DeleteAsync()
     {
         await _fileAccess.DeleteAsync();
+    }
+
+    public void Dispose()
+    {
+        _fileAccess.Dispose();
     }
 }

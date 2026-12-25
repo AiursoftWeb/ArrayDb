@@ -12,12 +12,13 @@ public class CachedFileAccessService(
     long initialUnderlyingFileSizeIfNotExists, // 16 MB
     int cachePageSize, // 16 MB
     int maxCachedPagesCount, // 64 pages cached in memory at most (1 GB)
-    int hotCacheItems) // most recent 16 pages are considered hot and will not be moved even they are used
+    int hotCacheItems) : IDisposable // most recent 16 pages are considered hot and will not be moved even they are used
 {
     private readonly FileAccessService _underlyingAccessService = new(path, initialUnderlyingFileSizeIfNotExists);
     private readonly Dictionary<long, byte[]> _cache = new();
     private readonly LinkedList<long> _lruList = new();
     private readonly object _cacheLock = new();
+    private bool _disposed;
     public int CacheHitCount;
     public int CacheMissCount;
     public int LruUpdateCount;
@@ -223,5 +224,22 @@ Underlying file access service statistics:
         }
 
         await _underlyingAccessService.DeleteAsync();
+    }
+
+    public void Dispose()
+    {
+        lock (_cacheLock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            _cache.Clear();
+            _lruList.Clear();
+        }
+
+        _underlyingAccessService.Dispose();
     }
 }

@@ -158,6 +158,16 @@ public class ObjectBucket<[DynamicallyAccessedMembers(DynamicallyAccessedMemberT
         return _dynamicBucket.SyncAsync();
     }
 
+    public void Dispose()
+    {
+        _dynamicBucket.Dispose();
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        return _dynamicBucket.DisposeAsync();
+    }
+
     // Conversion methods
     private BucketItem ConvertToBucketItem(T obj)
     {
