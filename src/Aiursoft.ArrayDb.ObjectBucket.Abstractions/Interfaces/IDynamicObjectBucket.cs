@@ -2,7 +2,7 @@ using Aiursoft.ArrayDb.ObjectBucket.Abstractions.Models;
 
 namespace Aiursoft.ArrayDb.ObjectBucket.Abstractions.Interfaces;
 
-public interface IDynamicObjectBucket
+public interface IDynamicObjectBucket : IDisposable, IAsyncDisposable
 {
     int Count { get; }
     void Add(params BucketItem[] objs);

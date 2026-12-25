@@ -1,6 +1,6 @@
 namespace Aiursoft.ArrayDb.ObjectBucket.Abstractions.Interfaces;
 
-public interface IObjectBucket<T> where T : new()
+public interface IObjectBucket<T> : IDisposable, IAsyncDisposable where T : new()
 {
     /// <summary>
     /// The count of the items in the bucket that can be read.

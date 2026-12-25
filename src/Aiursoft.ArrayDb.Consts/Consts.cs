@@ -97,4 +97,12 @@ public static class Consts
     /// </summary>
     public const int ParallelSerializeThreshold = 8;
 
+    /// <summary>
+    /// The maximum number of partitions kept open with active file handles in a <c>PartitionedObjectBucket</c>.
+    /// Each open partition holds two file handles (structure and string data).
+    /// When exceeded, the least recently used idle partition is synced and closed.
+    /// Set to 0 or a negative value for unlimited open partitions. Default is 256.
+    /// </summary>
+    public const int DefaultMaxOpenPartitions = 256;
+
 }
