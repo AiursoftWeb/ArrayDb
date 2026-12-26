@@ -13,6 +13,7 @@ public class FileAccessService : IDisposable
     private long _currentSize;
     private readonly object _expandSizeLock = new();
     private readonly long _initialSizeIfNotExists;
+    private readonly long _maxExpandStep;
     private SafeFileHandle _fileHandle;
     private bool _disposed;
 
@@ -41,10 +42,14 @@ File access service statistics:
         }
     }
 
-    public FileAccessService(string path, long initialSizeIfNotExists)
+    public FileAccessService(
+        string path,
+        long initialSizeIfNotExists,
+        long maxExpandStep = Consts.Consts.MaxPhysicalFileExpandStep)
     {
         Path = path;
         _initialSizeIfNotExists = initialSizeIfNotExists;
+        _maxExpandStep = Math.Max(maxExpandStep, 4096);
         if (!File.Exists(path))
         {
             using var fs = File.Create(path);
@@ -111,12 +116,16 @@ File access service statistics:
 
         lock (_expandSizeLock)
         {
-            var sizeToAdjust = _currentSize;
-            if (offset + dataLength > sizeToAdjust)
+            var previousSize = _currentSize;
+            var requiredSize = offset + dataLength;
+            if (requiredSize > previousSize)
             {
-                while (offset + dataLength > sizeToAdjust)
+                var minStep = Math.Max(_initialSizeIfNotExists, 4096);
+                var sizeToAdjust = previousSize;
+                while (requiredSize > sizeToAdjust)
                 {
-                    sizeToAdjust *= 2;
+                    var step = Math.Max(Math.Min(sizeToAdjust, _maxExpandStep), minStep);
+                    sizeToAdjust += step;
                 }
 
                 using (var fs = new FileStream(Path, FileMode.Open, FileAccess.Write, GetFileShare()))
@@ -124,7 +133,7 @@ File access service statistics:
                     fs.SetLength(sizeToAdjust);
                 }
 
-                FillFile(_fileHandle, sizeToAdjust / 2, sizeToAdjust);
+                FillFile(_fileHandle, previousSize, sizeToAdjust);
                 _currentSize = sizeToAdjust;
                 Interlocked.Increment(ref ExpandSizeCount);
             }
@@ -142,22 +151,26 @@ File access service statistics:
     /// <param name="end">The end position to fill</param>
     private void FillFile(SafeFileHandle handle, long start, long end)
     {
-        long currentOffset = start;
-        var buffer = new byte[_initialSizeIfNotExists];
+        var currentOffset = start;
+        var chunkSize = (int)Math.Clamp(_initialSizeIfNotExists, 64 * 1024, 1024 * 1024);
+        var buffer = new byte[chunkSize];
         while (currentOffset < end)
         {
-            RandomAccess.Write(handle, buffer, currentOffset);
-            currentOffset += buffer.Length;
+            var toWrite = (int)Math.Min(buffer.Length, end - currentOffset);
+            RandomAccess.Write(handle, buffer.AsSpan(0, toWrite), currentOffset);
+            currentOffset += toWrite;
         }
     }
 
     private void FillFileStream(FileStream fs, long start, long end)
     {
         fs.Seek(start, SeekOrigin.Begin);
-        var buffer = new byte[_initialSizeIfNotExists];
+        var chunkSize = (int)Math.Clamp(_initialSizeIfNotExists, 64 * 1024, 1024 * 1024);
+        var buffer = new byte[chunkSize];
         while (fs.Position < end)
         {
-            fs.Write(buffer, 0, buffer.Length);
+            var toWrite = (int)Math.Min(buffer.Length, end - fs.Position);
+            fs.Write(buffer, 0, toWrite);
         }
     }
 

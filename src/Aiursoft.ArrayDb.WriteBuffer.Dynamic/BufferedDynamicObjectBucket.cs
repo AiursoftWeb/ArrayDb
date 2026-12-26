@@ -19,6 +19,7 @@ public class BufferedDynamicObjectBucket(
     private bool _isWriting;
     private bool _isCoolingDown;
     private ExceptionDispatchInfo? _lastBackgroundException;
+    private readonly CancellationTokenSource _disposeCts = new();
     private int _disposed;
     private readonly ReaderWriterLockSlim _bufferLock = new();
     private readonly object _bufferWriteSwapLock = new();
@@ -157,7 +158,14 @@ public class BufferedDynamicObjectBucket(
                         maxSleepMilliSecondsWhenCold,
                         stopSleepingWhenWriteBufferItemsMoreThan,
                         _activeBuffer.Count);
-                    await Task.Delay(sleepTime);
+                    try
+                    {
+                        await Task.Delay(sleepTime, _disposeCts.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // Dispose requested: skip remaining cooldown and flush buffered items immediately.
+                    }
 
                     lock (_engineStatusSwitchLock)
                     {
@@ -310,6 +318,8 @@ Underlying dynamic object bucket statistics:
             return;
         }
 
+        await _disposeCts.CancelAsync();
+
         try
         {
             await SyncAsync();
@@ -318,6 +328,7 @@ Underlying dynamic object bucket statistics:
         {
             await innerBucket.DisposeAsync();
             _bufferLock.Dispose();
+            _disposeCts.Dispose();
         }
     }
 

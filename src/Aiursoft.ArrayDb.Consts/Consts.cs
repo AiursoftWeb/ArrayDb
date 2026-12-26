@@ -105,4 +105,11 @@ public static class Consts
     /// </summary>
     public const int DefaultMaxOpenPartitions = 256;
 
+    /// <summary>
+    /// The maximum single expansion step in bytes when growing an ArrayDb backing file.
+    /// Files double up to this step size, then grow linearly by this step to avoid
+    /// multi-hundred-MB spikes and long synchronous zero-fill stalls. Default is 16 MB.
+    /// </summary>
+    public const long MaxPhysicalFileExpandStep = 0x1000000;
+
 }

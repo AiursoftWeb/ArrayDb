@@ -244,4 +244,39 @@ public class FileAccessServiceTests : ArrayDbTestBase
         Assert.AreEqual(0, _service.SeekWriteCount);
         Assert.AreEqual(0, _service.SeekReadCount);
     }
+
+    [TestMethod]
+    public void TestCappedLinearExpansionAndExactZeroFill()
+    {
+        const long initSize = 64 * 1024;
+        const long maxStep = 256 * 1024;
+        var path = Path.Combine(Path.GetTempPath(), $"arraydb-linear-{Guid.NewGuid():N}.dat");
+        try
+        {
+            using var svc = new FileAccessService(path, initSize, maxExpandStep: maxStep);
+            var marker = new byte[] { 0xAA, 0xBB, 0xCC, 0xDD };
+            svc.WriteInFile(10, marker);
+
+            // 64 KB -> 128 KB -> 256 KB -> 512 KB -> 768 KB (capped at +256 KB linear step, NOT 1 MB!)
+            svc.WriteInFile(600 * 1024, marker);
+            Assert.AreEqual(768 * 1024, new FileInfo(path).Length);
+
+            // Previously written bytes survive and skipped gap is cleanly zero-filled
+            CollectionAssert.AreEqual(marker, svc.ReadInFile(10, marker.Length));
+            CollectionAssert.AreEqual(marker, svc.ReadInFile(600 * 1024, marker.Length));
+            var gap = svc.ReadInFile(500 * 1024, 64);
+            Assert.IsTrue(gap.All(b => b == 0), "Expected multi-step expansion gap to be zero-filled.");
+
+            // Next cross grows linearly by +256 KB -> 1024 KB
+            svc.WriteInFile(800 * 1024, marker);
+            Assert.AreEqual(1024 * 1024, new FileInfo(path).Length);
+        }
+        finally
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+    }
 }

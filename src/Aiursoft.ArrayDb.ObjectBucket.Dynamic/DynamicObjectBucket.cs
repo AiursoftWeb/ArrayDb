@@ -14,6 +14,7 @@ public class DynamicObjectBucket : IDynamicObjectBucket
     public int Count => ArchivedItemsCount;
     public int SpaceProvisionedItemsCount { get; private set; }
     public int ArchivedItemsCount { get; private set; }
+    public bool RecoveredFromCrash { get; }
 
     private const int CountMarkerSize = sizeof(int) + sizeof(int);
     private readonly object _expandLengthLock = new();
@@ -55,9 +56,15 @@ public class DynamicObjectBucket : IDynamicObjectBucket
             hotCacheItems: hotCacheItems);
 
         (SpaceProvisionedItemsCount, ArchivedItemsCount) = GetItemsCount();
-        if (SpaceProvisionedItemsCount != ArchivedItemsCount)
+        if (SpaceProvisionedItemsCount > ArchivedItemsCount && ArchivedItemsCount >= 0)
         {
-            throw new Exception($"The space provisioned items count and archived items count are not equal. The file may be corrupted. Is the process crashed in the middle of writing? (SpaceProvisionedItemsCount: {SpaceProvisionedItemsCount}, ArchivedItemsCount: {ArchivedItemsCount})");
+            SpaceProvisionedItemsCount = ArchivedItemsCount;
+            SaveCount(SpaceProvisionedItemsCount, ArchivedItemsCount);
+            RecoveredFromCrash = true;
+        }
+        else if (SpaceProvisionedItemsCount != ArchivedItemsCount || ArchivedItemsCount < 0)
+        {
+            throw new Exception($"The space provisioned items count and archived items count are invalid. The file may be corrupted. (SpaceProvisionedItemsCount: {SpaceProvisionedItemsCount}, ArchivedItemsCount: {ArchivedItemsCount})");
         }
 
         _itemSize = GetItemSize();
