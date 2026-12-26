@@ -308,4 +308,99 @@ public class PartitionedHardeningTests
         Assert.AreEqual(15, verify.Count);
         Assert.AreEqual("Dyn-14", verify.Read(14).Properties["Text"].Value);
     }
+
+    [TestMethod]
+    public async Task TestLruEvictionDoesNotBlockCallerOnLongCooldown()
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await using (var db = new PartitionedObjectBucket<DataWithDefaultPartition, int>(
+                         "async-evict-db",
+                         _testPath,
+                         initialSizeIfNotExists: SmallFileSize,
+                         cachePageSize: SmallPageSize,
+                         maxCachedPagesCount: 4,
+                         maxSleepMilliSecondsWhenCold: 2000,
+                         maxOpenPartitions: 2))
+        {
+            for (var p = 0; p < 3; p++)
+            {
+                for (var m = 0; m < 10; m++)
+                {
+                    db.Add(new DataWithDefaultPartition
+                    {
+                        Id = p * 100 + m,
+                        PartitionId = p,
+                        Message = $"Async-{p}-{m}"
+                    });
+                }
+            }
+
+            sw.Stop();
+            Assert.IsLessThan(1000, sw.ElapsedMilliseconds,
+                $"LRU eviction must return immediately without blocking on cooldown (took {sw.ElapsedMilliseconds}ms).");
+            Assert.IsLessThanOrEqualTo(2, db.OpenPartitionsCount);
+        }
+
+        await using var reopened = new PartitionedObjectBucket<DataWithDefaultPartition, int>(
+            "async-evict-db",
+            _testPath,
+            initialSizeIfNotExists: SmallFileSize,
+            cachePageSize: SmallPageSize,
+            maxCachedPagesCount: 4,
+            maxOpenPartitions: 4);
+        Assert.AreEqual(30, reopened.Count());
+        Assert.AreEqual("Async-0-9", reopened.Read(0, 9).Message);
+        Assert.AreEqual("Async-2-9", reopened.Read(2, 9).Message);
+    }
+
+    [TestMethod]
+    public async Task TestDynamicBucketRecoversFromMidWritePowerLoss()
+    {
+        var structurePath = Path.Combine(_testPath, "crash_structure.dat");
+        var stringPath = Path.Combine(_testPath, "crash_string.dat");
+        var def = new BucketItemTypeDefinition
+        {
+            Properties = new Dictionary<string, BucketItemPropertyType>
+            {
+                ["Id"] = BucketItemPropertyType.Int32,
+                ["Text"] = BucketItemPropertyType.String
+            }
+        };
+
+        await using (var bucket = new DynamicObjectBucket(def, structurePath, stringPath, SmallFileSize, SmallPageSize, 4))
+        {
+            for (var i = 0; i < 5; i++)
+            {
+                var item = new BucketItem();
+                item.Properties["Id"] = new BucketItemPropertyValue { Value = i, Type = BucketItemPropertyType.Int32 };
+                item.Properties["Text"] = new BucketItemPropertyValue { Value = $"Safe-{i}", Type = BucketItemPropertyType.String };
+                bucket.Add(item);
+            }
+        }
+
+        // Simulate power loss between writing SpaceProvisionedItemsCount (8) and ArchivedItemsCount (5)
+        await using (var fs = new FileStream(structurePath, FileMode.Open, FileAccess.ReadWrite))
+        {
+            fs.Position = 0;
+            fs.Write(BitConverter.GetBytes(8));
+        }
+
+        await using (var recovered = new DynamicObjectBucket(def, structurePath, stringPath, SmallFileSize, SmallPageSize, 4))
+        {
+            Assert.IsTrue(recovered.RecoveredFromCrash);
+            Assert.AreEqual(5, recovered.Count);
+            Assert.AreEqual(5, recovered.SpaceProvisionedItemsCount);
+            Assert.AreEqual("Safe-4", recovered.Read(4).Properties["Text"].Value);
+
+            var extra = new BucketItem();
+            extra.Properties["Id"] = new BucketItemPropertyValue { Value = 5, Type = BucketItemPropertyType.Int32 };
+            extra.Properties["Text"] = new BucketItemPropertyValue { Value = "Safe-5", Type = BucketItemPropertyType.String };
+            recovered.Add(extra);
+        }
+
+        await using var clean = new DynamicObjectBucket(def, structurePath, stringPath, SmallFileSize, SmallPageSize, 4);
+        Assert.IsFalse(clean.RecoveredFromCrash);
+        Assert.AreEqual(6, clean.Count);
+        Assert.AreEqual("Safe-5", clean.Read(5).Properties["Text"].Value);
+    }
 }

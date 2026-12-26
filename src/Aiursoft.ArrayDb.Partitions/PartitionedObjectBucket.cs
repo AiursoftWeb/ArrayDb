@@ -284,19 +284,26 @@ Partitioned object buket with item type {typeof(T).Name} and partition key {type
 
         foreach (var (key, bucket, tcs) in evicted)
         {
-            try
+            _ = Task.Run(async () =>
             {
-                bucket.Dispose();
-            }
-            finally
-            {
-                lock (_partitionsLock)
+                try
                 {
-                    _closingPartitions.Remove(key);
+                    await bucket.DisposeAsync();
                 }
+                catch
+                {
+                    // Avoid unobserved background exceptions during LRU eviction.
+                }
+                finally
+                {
+                    lock (_partitionsLock)
+                    {
+                        _closingPartitions.Remove(key);
+                    }
 
-                tcs.TrySetResult();
-            }
+                    tcs.TrySetResult();
+                }
+            });
         }
     }
 
