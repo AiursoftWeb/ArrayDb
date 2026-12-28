@@ -1,6 +1,5 @@
 using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
-using System.Text;
 using Aiursoft.ArrayDb.Consts;
 using Aiursoft.ArrayDb.ObjectBucket.Abstractions.Models;
 using Aiursoft.ArrayDb.ReadLruCache;
@@ -71,8 +70,9 @@ Underlying cached file access service statistics:
 
     private long GetStringFileEndOffset()
     {
-        var buffer = _fileAccess.ReadInFile(0, EndOffsetSize);
-        var offSet = BitConverter.ToInt64(buffer, 0);
+        Span<byte> buffer = stackalloc byte[EndOffsetSize];
+        _fileAccess.ReadInto(0, buffer);
+        var offSet = BitConverter.ToInt64(buffer);
         // When initially the file is empty, we need to reserve the first 8 bytes for EndOffset
         return offSet <= EndOffsetSize ? EndOffsetSize : offSet;
     }
@@ -173,8 +173,7 @@ Underlying cached file access service statistics:
             return string.Empty;
         }
 
-        var stringBytes = _fileAccess.ReadInFile(offset, length);
-        return Encoding.UTF8.GetString(stringBytes);
+        return _fileAccess.ReadStringUtf8(offset, length);
     }
 
     public async Task DeleteAsync()

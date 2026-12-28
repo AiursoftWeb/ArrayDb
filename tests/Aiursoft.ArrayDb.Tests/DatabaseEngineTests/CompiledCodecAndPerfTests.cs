@@ -525,4 +525,40 @@ public class CompiledCodecAndPerfTests : ArrayDbTestBase
             await bucket.DisposeAsync();
         }
     }
+
+    [TestMethod]
+    public void ZeroCopyObjectBucket_ReadsAcross64KbPageBoundariesInStructureAndStringFiles()
+    {
+        const int count = 600;
+        var items = Enumerable.Range(0, count).Select(i =>
+        {
+            var e = CreateSampleEntity(i);
+            e.StringProp = $"跨页零拷贝-{i}-{new string('字', 120)}";
+            return e;
+        }).ToArray();
+
+        using var bucket = new ObjectBucket<AllTypesEntity>(
+            TestFilePath,
+            TestFilePathStrings,
+            initialSizeIfNotExists: 64 * 1024,
+            cachePageSize: 64 * 1024,
+            maxCachedPagesCount: 8,
+            hotCacheItems: 2);
+
+        bucket.Add(items);
+
+        // Single reads across multiple 64 KB pages
+        for (var i = 0; i < count; i += 7)
+        {
+            AssertEntityMatches(items[i], bucket.Read(i), i);
+        }
+
+        // Full bulk read spans multiple 64 KB pages (cross-page pooled buffer path)
+        var bulk = bucket.ReadBulk(0, count);
+        Assert.HasCount(count, bulk);
+        for (var i = 0; i < count; i++)
+        {
+            AssertEntityMatches(items[i], bulk[i], i);
+        }
+    }
 }

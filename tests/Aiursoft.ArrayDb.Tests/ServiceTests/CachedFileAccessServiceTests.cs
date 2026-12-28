@@ -411,4 +411,98 @@ public class CachedFileAccessServiceTests : ArrayDbTestBase
             CollectionAssert.AreEqual(finalBytes[p], actual, $"Stale cache detected on page {p}.");
         }
     }
+
+    [TestMethod]
+    public void TestZeroCopyReadStringAndReadWithBufferSingleAndCrossPage()
+    {
+        var singleText = "你好 ArrayDb 10.0.5! 🚀";
+        var singleBytes = System.Text.Encoding.UTF8.GetBytes(singleText);
+        _service.WriteInFile(100, singleBytes);
+        Assert.AreEqual(singleText, _service.ReadStringUtf8(100, singleBytes.Length));
+        Assert.AreEqual(string.Empty, _service.ReadStringUtf8(100, 0));
+
+        var singleRead = _service.ReadWithBuffer(100, singleBytes.Length, singleBytes.Length, static (buf, off, len) =>
+        {
+            var copy = new byte[len];
+            Buffer.BlockCopy(buf, off, copy, 0, len);
+            return copy;
+        });
+        CollectionAssert.AreEqual(singleBytes, singleRead);
+
+        // Split multi-byte UTF-8 text right across the page 0 / page 1 boundary.
+        var crossText = "跨页边界测试🌟🚀你好世界";
+        var crossBytes = System.Text.Encoding.UTF8.GetBytes(crossText);
+        var crossOffset = PageSize - 10;
+        _service.WriteInFile(crossOffset, crossBytes);
+
+        Assert.AreEqual(crossText, _service.ReadStringUtf8(crossOffset, crossBytes.Length));
+
+        var dest = new byte[crossBytes.Length];
+        _service.ReadInto(crossOffset, dest);
+        CollectionAssert.AreEqual(crossBytes, dest);
+
+        var crossRead = _service.ReadWithBuffer(crossOffset, crossBytes.Length, crossBytes.Length, static (buf, off, len) =>
+        {
+            var copy = new byte[len];
+            Buffer.BlockCopy(buf, off, copy, 0, len);
+            return copy;
+        });
+        CollectionAssert.AreEqual(crossBytes, crossRead);
+    }
+
+    [TestMethod]
+    public void TestRwLockHotHitsColdPromotionAndIdempotentDispose()
+    {
+        if (File.Exists(TestFilePath))
+        {
+            File.Delete(TestFilePath);
+        }
+
+        _service = new CachedFileAccessService(
+            TestFilePath,
+            initialUnderlyingFileSizeIfNotExists: InitialSize,
+            cachePageSize: PageSize,
+            maxCachedPagesCount: 8,
+            hotCacheItems: 2);
+
+        const int pageCount = 6;
+        var expected = new byte[pageCount][];
+        for (var p = 0; p < pageCount; p++)
+        {
+            expected[p] = Enumerable.Repeat((byte)(p + 10), PageSize).ToArray();
+            _service.WriteInFile(p * (long)PageSize, expected[p]);
+            _ = _service.ReadInFile(p * (long)PageSize, 16);
+        }
+
+        _service.ResetAllStatistics();
+
+        var serviceRef = _service;
+        var tasks = Enumerable.Range(0, 8).Select(worker => Task.Factory.StartNew(state =>
+        {
+            var (svc, id, pages) = ((CachedFileAccessService, int, byte[][]))state!;
+            for (var i = 0; i < 200; i++)
+            {
+                // Half read hot tail (pages 4-5), half force O(1) LRU promotion (pages 0-3).
+                var page = i % 2 == 0 ? 4 + ((id + i) % 2) : (id + i) % 4;
+                var val = svc.ReadWithBuffer(page * (long)PageSize, 8, (byte)(page + 10), static (buf, off, expect) =>
+                {
+                    for (var k = 0; k < 8; k++)
+                    {
+                        if (buf[off + k] != expect) return false;
+                    }
+
+                    return true;
+                });
+                Assert.IsTrue(val, $"Mismatch on page {page}");
+                Assert.AreEqual(pages[page][0], svc.ReadInFile(page * (long)PageSize, 1)[0]);
+            }
+        }, (serviceRef, worker, expected), CancellationToken.None, TaskCreationOptions.DenyChildAttach, TaskScheduler.Default)).ToArray();
+        Task.WaitAll(tasks);
+
+        Assert.IsGreaterThan(0, _service.CacheHitCount);
+        Assert.IsGreaterThan(0, _service.LruUpdateCount);
+
+        _service.Dispose();
+        _service.Dispose(); // Must be idempotent
+    }
 }

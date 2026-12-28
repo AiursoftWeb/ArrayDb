@@ -73,9 +73,10 @@ public class DynamicObjectBucket : IDynamicObjectBucket
 
     private (int provisioned, int archived) GetItemsCount()
     {
-        var provisionedAndArchived = StructureFileAccess.ReadInFile(0, CountMarkerSize);
-        var provisioned = BitConverter.ToInt32(provisionedAndArchived, 0);
-        var archived = BitConverter.ToInt32(provisionedAndArchived, sizeof(int));
+        Span<byte> provisionedAndArchived = stackalloc byte[CountMarkerSize];
+        StructureFileAccess.ReadInto(0, provisionedAndArchived);
+        var provisioned = BitConverter.ToInt32(provisionedAndArchived);
+        var archived = BitConverter.ToInt32(provisionedAndArchived[sizeof(int)..]);
         return (provisioned, archived);
     }
 
@@ -115,19 +116,28 @@ public class DynamicObjectBucket : IDynamicObjectBucket
         Interlocked.Increment(ref BulkAppendCount);
     }
 
-    internal byte[] ReadSerializedItem(int index)
+    internal TResult ReadSerializedItem<TResult>(
+        int index,
+        Func<byte[], int, StringRepository.ObjectStorage.StringRepository, TResult> deserializer)
     {
         if (index < 0 || index >= ArchivedItemsCount)
         {
             throw new ArgumentOutOfRangeException(nameof(index));
         }
 
-        var data = StructureFileAccess.ReadInFile((long)_itemSize * index + CountMarkerSize, _itemSize);
+        var result = StructureFileAccess.ReadWithBuffer(
+            (long)_itemSize * index + CountMarkerSize,
+            _itemSize,
+            StringRepository,
+            deserializer);
         Interlocked.Increment(ref ReadCount);
-        return data;
+        return result;
     }
 
-    internal byte[] ReadSerializedItemsBulk(int indexFrom, int take)
+    internal TResult[] ReadSerializedItemsBulk<TResult>(
+        int indexFrom,
+        int take,
+        Func<byte[], int, StringRepository.ObjectStorage.StringRepository, TResult> deserializer)
     {
         if (take < 0)
         {
@@ -144,9 +154,38 @@ public class DynamicObjectBucket : IDynamicObjectBucket
             return [];
         }
 
-        var data = StructureFileAccess.ReadInFile((long)_itemSize * indexFrom + CountMarkerSize, _itemSize * take);
+        var result = StructureFileAccess.ReadWithBuffer(
+            (long)_itemSize * indexFrom + CountMarkerSize,
+            _itemSize * take,
+            (Take: take, ItemSize: _itemSize, Repo: StringRepository, Deserializer: deserializer),
+            static (buffer, baseOffset, state) =>
+            {
+                var items = new TResult[state.Take];
+                if (state.Take >= Consts.Consts.ParallelSerializeThreshold)
+                {
+                    Parallel.For(0, state.Take, i =>
+                        items[i] = state.Deserializer(buffer, baseOffset + state.ItemSize * i, state.Repo));
+                }
+                else
+                {
+                    try
+                    {
+                        for (var i = 0; i < state.Take; i++)
+                        {
+                            items[i] = state.Deserializer(buffer, baseOffset + state.ItemSize * i, state.Repo);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        throw new AggregateException(ex);
+                    }
+                }
+
+                return items;
+            });
+
         Interlocked.Increment(ref ReadBulkCount);
-        return data;
+        return result;
     }
 
     public int GetItemSize()
@@ -531,9 +570,13 @@ public class DynamicObjectBucket : IDynamicObjectBucket
             throw new ArgumentOutOfRangeException(nameof(index));
         }
 
-        var data = StructureFileAccess.ReadInFile((long)_itemSize * index + CountMarkerSize, _itemSize);
+        var result = StructureFileAccess.ReadWithBuffer(
+            (long)_itemSize * index + CountMarkerSize,
+            _itemSize,
+            this,
+            static (buffer, offset, self) => self.DeserializeBytes(buffer, offset));
         Interlocked.Increment(ref ReadCount);
-        return DeserializeBytes(data);
+        return result;
     }
 
     public BucketItem[] ReadBulk(int indexFrom, int take)
@@ -548,22 +591,30 @@ public class DynamicObjectBucket : IDynamicObjectBucket
             return [];
         }
 
-        // Load binary data from disk and deserialize them.
-        var data = StructureFileAccess.ReadInFile((long)_itemSize * indexFrom + CountMarkerSize, _itemSize * take);
-        var result = new BucketItem[take];
-        if (take >= Consts.Consts.ParallelSerializeThreshold)
-            Parallel.For(0, take, i => result[i] = DeserializeBytes(data, _itemSize * i));
-        else
-        {
-            try
+        var result = StructureFileAccess.ReadWithBuffer(
+            (long)_itemSize * indexFrom + CountMarkerSize,
+            _itemSize * take,
+            (Self: this, Take: take),
+            static (buffer, baseOffset, state) =>
             {
-                for (var i = 0; i < take; i++) result[i] = DeserializeBytes(data, _itemSize * i);
-            }
-            catch (Exception ex)
-            {
-                throw new AggregateException(ex);
-            }
-        }
+                var items = new BucketItem[state.Take];
+                if (state.Take >= Consts.Consts.ParallelSerializeThreshold)
+                    Parallel.For(0, state.Take, i => items[i] = state.Self.DeserializeBytes(buffer, baseOffset + state.Self._itemSize * i));
+                else
+                {
+                    try
+                    {
+                        for (var i = 0; i < state.Take; i++)
+                            items[i] = state.Self.DeserializeBytes(buffer, baseOffset + state.Self._itemSize * i);
+                    }
+                    catch (Exception ex)
+                    {
+                        throw new AggregateException(ex);
+                    }
+                }
+
+                return items;
+            });
         Interlocked.Increment(ref ReadBulkCount);
         return result;
     }
