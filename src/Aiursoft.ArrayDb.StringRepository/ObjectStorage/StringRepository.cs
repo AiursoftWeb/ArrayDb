@@ -83,8 +83,11 @@ Underlying cached file access service statistics:
         lock (_expandSizeLock)
         {
             writeOffset = FileEndOffset;
-            FileEndOffset += length;
-            _fileAccess.WriteInFile(0, BitConverter.GetBytes(FileEndOffset));
+            var newEndOffset = writeOffset + length;
+            Volatile.Write(ref FileEndOffset, newEndOffset);
+            Span<byte> offsetBytes = stackalloc byte[sizeof(long)];
+            BitConverter.TryWriteBytes(offsetBytes, newEndOffset);
+            _fileAccess.WriteInFile(0, offsetBytes);
         }
         Interlocked.Increment(ref RequestWriteSpaceCount);
         return writeOffset;
@@ -100,7 +103,30 @@ Underlying cached file access service statistics:
     /// <returns>An array of SavedString objects containing the offsets and lengths of each processed string in the file.</returns>
     public PersistedString[] BulkWriteStringContentAndGetOffsets(byte[][] processedStrings) // Multi-thread safe
     {
-        var totalLength = processedStrings.Sum(s => s.Length);
+        if (processedStrings.Length == 0)
+        {
+            return Array.Empty<PersistedString>();
+        }
+
+        var totalLength = 0;
+        for (var i = 0; i < processedStrings.Length; i++)
+        {
+            totalLength += processedStrings[i].Length;
+        }
+
+        if (totalLength == 0)
+        {
+            var currentEnd = Volatile.Read(ref FileEndOffset);
+            var emptyResult = new PersistedString[processedStrings.Length];
+            for (var index = 0; index < processedStrings.Length; index++)
+            {
+                emptyResult[index] = new PersistedString { Offset = currentEnd, Length = 0 };
+            }
+
+            Interlocked.Increment(ref BulkWriteStringsCount);
+            return emptyResult;
+        }
+
         var rentedBuffer = ArrayPool<byte>.Shared.Rent(totalLength);
         try
         {
@@ -142,6 +168,11 @@ Underlying cached file access service statistics:
     public string LoadStringContent(long offset, int length)
     {
         Interlocked.Increment(ref LoadStringContentCount);
+        if (length == 0)
+        {
+            return string.Empty;
+        }
+
         var stringBytes = _fileAccess.ReadInFile(offset, length);
         return Encoding.UTF8.GetString(stringBytes);
     }

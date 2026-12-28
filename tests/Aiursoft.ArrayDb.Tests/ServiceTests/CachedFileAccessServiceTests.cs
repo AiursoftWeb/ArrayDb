@@ -326,4 +326,89 @@ public class CachedFileAccessServiceTests : ArrayDbTestBase
         Assert.AreEqual(10, _service.CacheMissCount);
         Assert.AreEqual(20, _service.CacheHitCount);
     }
+
+    [TestMethod]
+    public void TestMultiPageWriteUpdatesCachedTailPage()
+    {
+        // Warm page 1 in cache while leaving page 0 uncached.
+        var initialPage1 = Enumerable.Repeat((byte)0xEE, PageSize).ToArray();
+        _service.WriteInFile(PageSize, initialPage1);
+        _ = _service.ReadInFile(PageSize, PageSize);
+
+        // Write across uncached page 0 into cached page 1.
+        const int writeStart = PageSize - 128;
+        const int writeLength = 256;
+        var payload = Enumerable.Range(0, writeLength).Select(i => (byte)i).ToArray();
+        _service.WriteInFile(writeStart, payload);
+
+        // Page 1 cache hit must reflect the exact tail slice [128..256), NOT [0..128).
+        var readBack = _service.ReadInFile(writeStart, writeLength);
+        CollectionAssert.AreEqual(payload, readBack);
+    }
+
+    [TestMethod]
+    public void TestConcurrentColdReadsAndOverlappingWrites()
+    {
+        if (File.Exists(TestFilePath))
+        {
+            File.Delete(TestFilePath);
+        }
+
+        _service = new CachedFileAccessService(
+            TestFilePath,
+            initialUnderlyingFileSizeIfNotExists: InitialSize,
+            cachePageSize: PageSize,
+            maxCachedPagesCount: 8,
+            hotCacheItems: 2);
+
+        const int pageCount = 6;
+        var finalBytes = new byte[pageCount][];
+        for (var p = 0; p < pageCount; p++)
+        {
+            finalBytes[p] = Enumerable.Repeat((byte)(p + 1), PageSize).ToArray();
+        }
+
+        var errors = new System.Collections.Concurrent.ConcurrentBag<Exception>();
+        var writer = Task.Run(() =>
+        {
+            for (var round = 0; round < 20; round++)
+            {
+                for (var p = 0; p < pageCount; p++)
+                {
+                    var bytes = round == 19
+                        ? finalBytes[p]
+                        : Enumerable.Repeat((byte)(0x80 + round), PageSize).ToArray();
+                    _service.WriteInFile(p * (long)PageSize, bytes);
+                }
+            }
+        });
+
+        var readers = Enumerable.Range(0, 4).Select(readerId => Task.Run(() =>
+        {
+            try
+            {
+                var rng = new Random(readerId);
+                while (!writer.IsCompleted)
+                {
+                    var page = rng.Next(pageCount);
+                    var data = _service.ReadInFile(page * (long)PageSize, 16);
+                    Assert.HasCount(16, data);
+                }
+            }
+            catch (Exception ex)
+            {
+                errors.Add(ex);
+            }
+        })).ToArray();
+
+        Task.WaitAll([writer, .. readers]);
+        Assert.AreEqual(0, errors.Count, string.Join("; ", errors.Select(e => e.Message)));
+
+        // After all overlapping writes finish, cached reads must match the final written bytes (no stale cache poisoning).
+        for (var p = 0; p < pageCount; p++)
+        {
+            var actual = _service.ReadInFile(p * (long)PageSize, PageSize);
+            CollectionAssert.AreEqual(finalBytes[p], actual, $"Stale cache detected on page {p}.");
+        }
+    }
 }

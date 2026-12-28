@@ -279,4 +279,55 @@ public class FileAccessServiceTests : ArrayDbTestBase
             }
         }
     }
+
+    [TestMethod]
+    public void TestInstantExpansionTo64MbAndZeroReads()
+    {
+        const long initSize = 64 * 1024;
+        const long targetOffset = 63L * 1024 * 1024;
+        var path = Path.Combine(Path.GetTempPath(), $"arraydb-instant-{Guid.NewGuid():N}.dat");
+        try
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var svc = new FileAccessService(path, initSize);
+            try
+            {
+                var marker = new byte[] { 0x12, 0x34, 0x56, 0x78 };
+                svc.WriteInFile(0, marker);
+                svc.WriteInFile(targetOffset, marker);
+                sw.Stop();
+
+                Assert.IsGreaterThanOrEqualTo(64L * 1024 * 1024, new FileInfo(path).Length);
+                CollectionAssert.AreEqual(marker, svc.ReadInFile(0, marker.Length));
+                CollectionAssert.AreEqual(marker, svc.ReadInFile(targetOffset, marker.Length));
+
+                var unwrittenGap = svc.ReadInFile(32L * 1024 * 1024, 4096);
+                Assert.IsTrue(unwrittenGap.All(b => b == 0), "Unwritten sparse region must read back strictly as zeros.");
+                Assert.IsLessThan(2000, sw.ElapsedMilliseconds, $"Expanding to 64 MB should be instant without zero-fill stalls (took {sw.ElapsedMilliseconds}ms).");
+
+                // Concurrent reads and writes across the expansion boundary.
+                var boundaryBase = 64L * 1024 * 1024 - 1024;
+                var tasks = Enumerable.Range(0, 8).Select(worker => Task.Factory.StartNew(state =>
+                {
+                    var (targetService, id, baseOffset) = ((FileAccessService, int, long))state!;
+                    var payload = Enumerable.Repeat((byte)(id + 1), 512).ToArray();
+                    var writeOffset = baseOffset + id * 512L;
+                    targetService.WriteInFile(writeOffset, payload);
+                    CollectionAssert.AreEqual(payload, targetService.ReadInFile(writeOffset, payload.Length));
+                }, (svc, worker, boundaryBase), CancellationToken.None, TaskCreationOptions.DenyChildAttach, TaskScheduler.Default)).ToArray();
+                Task.WaitAll(tasks);
+            }
+            finally
+            {
+                svc.Dispose();
+            }
+        }
+        finally
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+    }
 }

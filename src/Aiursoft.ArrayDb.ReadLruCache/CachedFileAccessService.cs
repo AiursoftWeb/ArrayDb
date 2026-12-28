@@ -18,6 +18,8 @@ public class CachedFileAccessService(
     private readonly Dictionary<long, byte[]> _cache = new();
     private readonly LinkedList<long> _lruList = new();
     private readonly object _cacheLock = new();
+    private long _writeVersion;
+    private int _inFlightWrites;
     private bool _disposed;
     public int CacheHitCount;
     public int CacheMissCount;
@@ -53,73 +55,52 @@ Underlying file access service statistics:
 
     public void WriteInFile(long offset, byte[] data)
     {
-        // Update cache
-        lock (_cacheLock)
-        {
-            // Calculate page offsets
-            var startPage = offset / cachePageSize;
-            var endPage = (offset + data.Length) / cachePageSize;
-            var dataOffset = 0;
-
-            for (var page = startPage; page <= endPage; page++)
-            {
-                if (_cache.TryGetValue(page, out var cachedPage))
-                {
-                    // Calculate the range of bytes to update within the cached page
-                    var pageStart = page == startPage ? (int)(offset % cachePageSize) : 0;
-                    var bytesToWrite = Math.Min(data.Length - dataOffset, cachePageSize - pageStart);
-
-                    Interlocked.Increment(ref CacheWriteCount);
-
-                    // Update cached page data
-                    Array.Copy(data, dataOffset, cachedPage, pageStart, bytesToWrite);
-                    dataOffset += bytesToWrite;
-                }
-            }
-        }
-
-        // Drop cache
-        // lock (_cacheLock)
-        // {
-        //     var startPage = offset / cachePageSize;
-        //     var endPage = (offset + data.Length) / cachePageSize;
-        //     for (var page = startPage; page <= endPage; page++)
-        //     {
-        //         if (_cache.ContainsKey(page))
-        //         {
-        //             _cache.Remove(page);
-        //             _lruList.Remove(page);
-        //         }
-        //     }
-        // }
-
-        _underlyingAccessService.WriteInFile(offset, data);
+        WriteInFile(offset, data.AsSpan());
     }
 
     public void WriteInFile(long offset, ReadOnlySpan<byte> data)
     {
+        if (data.Length == 0)
+        {
+            _underlyingAccessService.WriteInFile(offset, data);
+            return;
+        }
+
         lock (_cacheLock)
         {
+            _inFlightWrites++;
+            _writeVersion++;
             var startPage = offset / cachePageSize;
-            var endPage = (offset + data.Length) / cachePageSize;
+            var endPage = (offset + data.Length - 1) / cachePageSize;
             var dataOffset = 0;
 
             for (var page = startPage; page <= endPage; page++)
             {
+                var pageStart = page == startPage ? (int)(offset % cachePageSize) : 0;
+                var bytesToWrite = Math.Min(data.Length - dataOffset, cachePageSize - pageStart);
+
                 if (_cache.TryGetValue(page, out var cachedPage))
                 {
-                    var pageStart = page == startPage ? (int)(offset % cachePageSize) : 0;
-                    var bytesToWrite = Math.Min(data.Length - dataOffset, cachePageSize - pageStart);
-
                     Interlocked.Increment(ref CacheWriteCount);
-
                     data.Slice(dataOffset, bytesToWrite).CopyTo(cachedPage.AsSpan(pageStart, bytesToWrite));
-                    dataOffset += bytesToWrite;
                 }
+
+                dataOffset += bytesToWrite;
             }
         }
 
-        _underlyingAccessService.WriteInFile(offset, data);
+        try
+        {
+            _underlyingAccessService.WriteInFile(offset, data);
+        }
+        finally
+        {
+            lock (_cacheLock)
+            {
+                _writeVersion++;
+                _inFlightWrites--;
+            }
+        }
     }
 
     public byte[] ReadInFile(long offset, int length)
@@ -147,6 +128,8 @@ Underlying file access service statistics:
 
     private byte[] GetPageFromCache(long pageOffset)
     {
+        long versionBefore;
+        bool hadInFlightWrite;
         lock (_cacheLock)
         {
             if (_cache.TryGetValue(pageOffset, out var cache))
@@ -160,6 +143,9 @@ Underlying file access service statistics:
                 Interlocked.Increment(ref CacheHitCount);
                 return cache;
             }
+
+            versionBefore = _writeVersion;
+            hadInFlightWrite = _inFlightWrites > 0;
         }
 
         // Read from disk outside the lock so that cache-hit requests are not blocked.
@@ -174,7 +160,11 @@ Underlying file access service statistics:
                 return existing;
             }
 
-            AddToCache(pageOffset, pageData);
+            if (!hadInFlightWrite && _writeVersion == versionBefore)
+            {
+                AddToCache(pageOffset, pageData);
+            }
+
             return pageData;
         }
     }
