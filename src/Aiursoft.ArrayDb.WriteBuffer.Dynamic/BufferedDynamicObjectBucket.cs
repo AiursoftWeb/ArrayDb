@@ -26,6 +26,8 @@ public class BufferedDynamicObjectBucket(
     private readonly object _engineStatusSwitchLock = new();
     private ConcurrentQueue<BucketItem> _activeBuffer = new();
     private ConcurrentQueue<BucketItem> _secondaryBuffer = new();
+    private BucketItem[] _flushingBuffer = Array.Empty<BucketItem>();
+    private int _flushingBaseCount;
 
     public int WriteTimesCount;
     public int WriteItemsCount;
@@ -40,7 +42,9 @@ public class BufferedDynamicObjectBucket(
             _bufferLock.EnterReadLock();
             try
             {
-                return innerBucket.Count + _activeBuffer.Count;
+                var flushing = _flushingBuffer;
+                var baseCount = flushing.Length > 0 ? _flushingBaseCount + flushing.Length : innerBucket.Count;
+                return baseCount + _activeBuffer.Count;
             }
             finally
             {
@@ -107,6 +111,7 @@ public class BufferedDynamicObjectBucket(
     {
         try
         {
+            BucketItem[] dataToWrite;
             _bufferLock.EnterWriteLock();
             try
             {
@@ -118,21 +123,44 @@ public class BufferedDynamicObjectBucket(
                     _secondaryBuffer = new ConcurrentQueue<BucketItem>();
                 }
 
-                var dataToWrite = bufferToPersist.ToArray();
+                dataToWrite = bufferToPersist.ToArray();
 
                 bufferToPersist.Clear();
 
                 if (dataToWrite.Length > 0)
                 {
-                    Interlocked.Add(ref ActualWriteItemsCount, dataToWrite.Length);
-                    Interlocked.Increment(ref ActualWriteTimesCount);
-
-                    innerBucket.Add(dataToWrite);
+                    _flushingBaseCount = innerBucket.Count;
+                    _flushingBuffer = dataToWrite;
                 }
             }
             finally
             {
                 _bufferLock.ExitWriteLock();
+            }
+
+            if (dataToWrite.Length > 0)
+            {
+                try
+                {
+                    Interlocked.Add(ref ActualWriteItemsCount, dataToWrite.Length);
+                    Interlocked.Increment(ref ActualWriteTimesCount);
+
+                    // Persist outside _bufferLock so readers stay unblocked during disk I/O.
+                    innerBucket.Add(dataToWrite);
+                }
+                finally
+                {
+                    _bufferLock.EnterWriteLock();
+                    try
+                    {
+                        _flushingBuffer = Array.Empty<BucketItem>();
+                        _flushingBaseCount = 0;
+                    }
+                    finally
+                    {
+                        _bufferLock.ExitWriteLock();
+                    }
+                }
             }
         }
         catch (Exception ex)
@@ -185,17 +213,29 @@ public class BufferedDynamicObjectBucket(
 
     public BucketItem Read(int index)
     {
+        if (index < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(index), "Index is out of range.");
+        }
+
         _bufferLock.EnterReadLock();
         try
         {
-            var innerCount = innerBucket.Count;
+            var flushing = _flushingBuffer;
+            var innerCount = flushing.Length > 0 ? _flushingBaseCount : innerBucket.Count;
             if (index < innerCount)
             {
                 return innerBucket.Read(index);
             }
 
+            var flushingIndex = index - innerCount;
+            if (flushingIndex < flushing.Length)
+            {
+                return flushing[flushingIndex];
+            }
+
             var bufferSnapshot = _activeBuffer.ToArray();
-            var bufferIndex = index - innerCount;
+            var bufferIndex = flushingIndex - flushing.Length;
             if (bufferIndex < bufferSnapshot.Length)
             {
                 return bufferSnapshot[bufferIndex];
@@ -219,7 +259,11 @@ public class BufferedDynamicObjectBucket(
                 throw new ArgumentOutOfRangeException(nameof(take), "读取数量必须大于0。");
             }
 
-            var totalItemsAvailable = innerBucket.Count + _activeBuffer.Count;
+            var flushing = _flushingBuffer;
+            var innerCount = flushing.Length > 0 ? _flushingBaseCount : innerBucket.Count;
+            var flushingEnd = innerCount + flushing.Length;
+            var activeBufferItems = _activeBuffer.ToArray();
+            var totalItemsAvailable = flushingEnd + activeBufferItems.Length;
 
             if (indexFrom < 0 || indexFrom >= totalItemsAvailable)
             {
@@ -231,21 +275,33 @@ public class BufferedDynamicObjectBucket(
                 throw new ArgumentOutOfRangeException(nameof(take), "读取范围超出可用项。");
             }
 
-            if (indexFrom < innerBucket.Count)
+            var result = new BucketItem[take];
+            var resultIndex = 0;
+
+            if (indexFrom < innerCount)
             {
-                var itemsToTakeFromInnerBucket = Math.Min(take, innerBucket.Count - indexFrom);
-                var fromInnerBucket = innerBucket.ReadBulk(indexFrom, itemsToTakeFromInnerBucket);
-                var remainingItemsToTake = take - itemsToTakeFromInnerBucket;
-
-                if (remainingItemsToTake <= 0)
-                    return fromInnerBucket;
-
-                var fromActiveBuffer = _activeBuffer.Take(remainingItemsToTake).ToArray();
-                return fromInnerBucket.Concat(fromActiveBuffer).ToArray();
+                var itemsFromInner = Math.Min(take, innerCount - indexFrom);
+                var fromInnerBucket = innerBucket.ReadBulk(indexFrom, itemsFromInner);
+                Array.Copy(fromInnerBucket, 0, result, 0, fromInnerBucket.Length);
+                resultIndex = fromInnerBucket.Length;
             }
 
-            var bufferIndex = indexFrom - innerBucket.Count;
-            return _activeBuffer.Skip(bufferIndex).Take(take).ToArray();
+            if (resultIndex < take && indexFrom + resultIndex < flushingEnd)
+            {
+                var flushingStartIndex = Math.Max(0, indexFrom - innerCount);
+                var itemsFromFlushing = Math.Min(take - resultIndex, flushing.Length - flushingStartIndex);
+                Array.Copy(flushing, flushingStartIndex, result, resultIndex, itemsFromFlushing);
+                resultIndex += itemsFromFlushing;
+            }
+
+            if (resultIndex < take)
+            {
+                var bufferStartIndex = Math.Max(0, indexFrom - flushingEnd);
+                var itemsFromBuffer = take - resultIndex;
+                Array.Copy(activeBufferItems, bufferStartIndex, result, resultIndex, itemsFromBuffer);
+            }
+
+            return result;
         }
         finally
         {
@@ -259,6 +315,8 @@ public class BufferedDynamicObjectBucket(
         await innerBucket.DeleteAsync();
         _activeBuffer.Clear();
         _secondaryBuffer.Clear();
+        _flushingBuffer = Array.Empty<BucketItem>();
+        _flushingBaseCount = 0;
     }
 
     public string OutputStatistics()
@@ -341,9 +399,17 @@ Underlying dynamic object bucket statistics:
     {
         get
         {
-            lock (_bufferWriteSwapLock)
+            _bufferLock.EnterReadLock();
+            try
             {
-                return _activeBuffer.Count;
+                lock (_bufferWriteSwapLock)
+                {
+                    return _flushingBuffer.Length + _activeBuffer.Count;
+                }
+            }
+            finally
+            {
+                _bufferLock.ExitReadLock();
             }
         }
     }

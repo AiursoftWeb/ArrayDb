@@ -39,6 +39,8 @@ public class BufferedObjectBuckets<T>(
 
     private ConcurrentQueue<T> _activeBuffer = new();
     private ConcurrentQueue<T> _secondaryBuffer = new();
+    private T[] _flushingBuffer = Array.Empty<T>();
+    private int _flushingBaseCount;
 
     public bool IsCold
     {
@@ -71,7 +73,9 @@ public class BufferedObjectBuckets<T>(
             _bufferLock.EnterReadLock(); // Get the buffer in a thread-safe way.
             try
             {
-                return innerBucket.Count + _activeBuffer.Count;
+                var flushing = _flushingBuffer;
+                var baseCount = flushing.Length > 0 ? _flushingBaseCount + flushing.Length : innerBucket.Count;
+                return baseCount + _activeBuffer.Count;
             }
             finally
             {
@@ -91,9 +95,17 @@ public class BufferedObjectBuckets<T>(
     {
         get
         {
-            lock (_bufferWriteSwapLock)
+            _bufferLock.EnterReadLock();
+            try
             {
-                return _activeBuffer.Count;
+                lock (_bufferWriteSwapLock)
+                {
+                    return _flushingBuffer.Length + _activeBuffer.Count;
+                }
+            }
+            finally
+            {
+                _bufferLock.ExitReadLock();
             }
         }
     }
@@ -167,7 +179,8 @@ Underlying object bucket statistics:
     {
         try
         {
-            _bufferLock.EnterWriteLock(); // Get the buffer in a thread-safe way.
+            T[] dataToWrite;
+            _bufferLock.EnterWriteLock();
             try
             {
                 ConcurrentQueue<T> bufferToPersist;
@@ -179,24 +192,46 @@ Underlying object bucket statistics:
                     _secondaryBuffer = new ConcurrentQueue<T>();
                 }
 
-                var dataToWrite = bufferToPersist.ToArray();
+                dataToWrite = bufferToPersist.ToArray();
 
                 // Release the buffer to avoid memory leak.
                 bufferToPersist.Clear();
 
                 if (dataToWrite.Length > 0)
                 {
-                    // Update statistics
-                    Interlocked.Add(ref ActualWriteItemsCount, dataToWrite.Length);
-                    Interlocked.Increment(ref ActualWriteTimesCount);
-
-                    // Process the buffer to persist
-                    innerBucket.Add(dataToWrite);
+                    _flushingBaseCount = innerBucket.Count;
+                    _flushingBuffer = dataToWrite;
                 }
             }
             finally
             {
                 _bufferLock.ExitWriteLock();
+            }
+
+            if (dataToWrite.Length > 0)
+            {
+                try
+                {
+                    // Update statistics
+                    Interlocked.Add(ref ActualWriteItemsCount, dataToWrite.Length);
+                    Interlocked.Increment(ref ActualWriteTimesCount);
+
+                    // Persist outside _bufferLock so readers stay unblocked during disk I/O.
+                    innerBucket.Add(dataToWrite);
+                }
+                finally
+                {
+                    _bufferLock.EnterWriteLock();
+                    try
+                    {
+                        _flushingBuffer = Array.Empty<T>();
+                        _flushingBaseCount = 0;
+                    }
+                    finally
+                    {
+                        _bufferLock.ExitWriteLock();
+                    }
+                }
             }
         }
         catch (Exception ex)
@@ -280,17 +315,29 @@ Underlying object bucket statistics:
 
     public T Read(int index)
     {
+        if (index < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(index), "Index is out of range.");
+        }
+
         _bufferLock.EnterReadLock(); // Get the buffer in a thread-safe way.
         try
         {
-            var innerCount = innerBucket.Count;
+            var flushing = _flushingBuffer;
+            var innerCount = flushing.Length > 0 ? _flushingBaseCount : innerBucket.Count;
             if (index < innerCount)
             {
                 return innerBucket.Read(index);
             }
 
+            var flushingIndex = index - innerCount;
+            if (flushingIndex < flushing.Length)
+            {
+                return flushing[flushingIndex];
+            }
+
             var bufferSnapshot = _activeBuffer.ToArray();
-            var bufferIndex = index - innerCount;
+            var bufferIndex = flushingIndex - flushing.Length;
             if (bufferIndex < bufferSnapshot.Length)
             {
                 return bufferSnapshot[bufferIndex];
@@ -320,9 +367,11 @@ Underlying object bucket statistics:
             }
 
             // Total items available for reading
-            var innerCount = innerBucket.Count;
+            var flushing = _flushingBuffer;
+            var innerCount = flushing.Length > 0 ? _flushingBaseCount : innerBucket.Count;
+            var flushingEnd = innerCount + flushing.Length;
             var activeBufferItems = _activeBuffer.ToArray(); // Create a snapshot to prevent inconsistency during read
-            var totalItemsAvailable = innerCount + activeBufferItems.Length;
+            var totalItemsAvailable = flushingEnd + activeBufferItems.Length;
 
             if (indexFrom < 0 || indexFrom >= totalItemsAvailable)
             {
@@ -347,10 +396,19 @@ Underlying object bucket statistics:
                 resultIndex = innerItems.Length;
             }
 
-            // Case 2: Reading from active buffer
+            // Case 2: Reading from flushing buffer
+            if (resultIndex < readItemsCount && indexFrom + resultIndex < flushingEnd)
+            {
+                var flushingStartIndex = Math.Max(0, indexFrom - innerCount);
+                var itemsFromFlushing = Math.Min(readItemsCount - resultIndex, flushing.Length - flushingStartIndex);
+                Array.Copy(flushing, flushingStartIndex, result, resultIndex, itemsFromFlushing);
+                resultIndex += itemsFromFlushing;
+            }
+
+            // Case 3: Reading from active buffer
             if (resultIndex < readItemsCount)
             {
-                var bufferStartIndex = Math.Max(0, indexFrom - innerCount);
+                var bufferStartIndex = Math.Max(0, indexFrom - flushingEnd);
                 var itemsFromBuffer = readItemsCount - resultIndex;
                 Array.Copy(activeBufferItems, bufferStartIndex, result, resultIndex, itemsFromBuffer);
             }
@@ -369,6 +427,8 @@ Underlying object bucket statistics:
         await innerBucket.DeleteAsync();
         _activeBuffer.Clear();
         _secondaryBuffer.Clear();
+        _flushingBuffer = Array.Empty<T>();
+        _flushingBaseCount = 0;
     }
 
     public async ValueTask DisposeAsync()

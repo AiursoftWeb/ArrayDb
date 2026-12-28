@@ -1,6 +1,6 @@
+using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
-using Aiursoft.ArrayDb.ObjectBucket.Abstractions.Attributes;
 using Aiursoft.ArrayDb.ObjectBucket.Abstractions.Interfaces;
 using Aiursoft.ArrayDb.ObjectBucket.Abstractions.Models;
 using Aiursoft.ArrayDb.ObjectBucket.Dynamic;
@@ -12,13 +12,18 @@ namespace Aiursoft.ArrayDb.ObjectBucket;
 /// The ObjectPersistOnDiskService class provides methods to serialize and deserialize objects to and from disk. Making the disk can be accessed as an array of objects.
 /// </summary>
 /// <typeparam name="T"></typeparam>
-public class ObjectBucket<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties)] T> : IObjectBucket<T>
+public class ObjectBucket<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties | DynamicallyAccessedMemberTypes.PublicParameterlessConstructor)] T> : IObjectBucket<T>
     where T : new()
 {
     private readonly DynamicObjectBucket _dynamicBucket;
+    private readonly CompiledObjectCodec<T> _codec;
 
     [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties)]
     private static readonly PropertyInfo[] _persistedProperties = typeof(T).GetPropertiesShouldPersistOnDisk();
+
+    private static readonly Lazy<CompiledObjectCodec<T>> _compiledCodec = new(
+        () => CompiledObjectCodec<T>.Build(_persistedProperties),
+        LazyThreadSafetyMode.ExecutionAndPublication);
 
     public int Count => _dynamicBucket.Count;
     public int SpaceProvisionedItemsCount => _dynamicBucket.SpaceProvisionedItemsCount;
@@ -41,106 +46,134 @@ public class ObjectBucket<[DynamicallyAccessedMembers(DynamicallyAccessedMemberT
         int maxCachedPagesCount = Consts.Consts.MaxReadCachedPagesCount,
         int hotCacheItems = Consts.Consts.ReadCacheHotCacheItems)
     {
-        var itemTypeDefinition = BuildBucketItemTypeDefinition(typeof(T));
+        _codec = _compiledCodec.Value;
 
         _dynamicBucket = new DynamicObjectBucket(
-            itemTypeDefinition,
+            _codec.TypeDefinition,
             structureFilePath,
             stringFilePath,
             initialSizeIfNotExists,
             cachePageSize,
             maxCachedPagesCount,
             hotCacheItems);
-    }
 
-    private static BucketItemTypeDefinition BuildBucketItemTypeDefinition(
-        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties)] Type type)
-    {
-        var properties = new Dictionary<string, BucketItemPropertyType>();
-        var fixedByteArrayLengths = new Dictionary<string, int>();
-
-        foreach (var prop in type.GetPropertiesShouldPersistOnDisk())
+        if (_dynamicBucket.ItemSize != _codec.ItemSize)
         {
-            BucketItemPropertyType propertyType;
-            switch (Type.GetTypeCode(prop.PropertyType))
-            {
-                case TypeCode.Int32:
-                    propertyType = BucketItemPropertyType.Int32;
-                    break;
-                case TypeCode.Boolean:
-                    propertyType = BucketItemPropertyType.Boolean;
-                    break;
-                case TypeCode.String:
-                    propertyType = BucketItemPropertyType.String;
-                    break;
-                case TypeCode.DateTime:
-                    propertyType = BucketItemPropertyType.DateTime;
-                    break;
-                case TypeCode.Int64:
-                    propertyType = BucketItemPropertyType.Int64;
-                    break;
-                case TypeCode.Single:
-                    propertyType = BucketItemPropertyType.Single;
-                    break;
-                case TypeCode.Double:
-                    propertyType = BucketItemPropertyType.Double;
-                    break;
-                default:
-                    if (prop.PropertyType == typeof(TimeSpan))
-                    {
-                        propertyType = BucketItemPropertyType.TimeSpan;
-                    }
-                    else if (prop.PropertyType == typeof(Guid))
-                    {
-                        propertyType = BucketItemPropertyType.Guid;
-                    }
-                    else if (prop.PropertyType == typeof(byte[]))
-                    {
-                        propertyType = BucketItemPropertyType.FixedSizeByteArray;
-
-                        var lengthAttribute = prop.GetCustomAttribute<FixedLengthStringAttribute>();
-                        if (lengthAttribute == null)
-                        {
-                            throw new Exception(
-                                $"The byte[] property '{prop.Name}' must have a FixedLengthStringAttribute.");
-                        }
-
-                        fixedByteArrayLengths[prop.Name] = lengthAttribute.BytesLength;
-                    }
-                    else
-                    {
-                        throw new Exception($"Unsupported property type: {prop.PropertyType}");
-                    }
-
-                    break;
-            }
-
-            properties[prop.Name] = propertyType;
+            throw new InvalidOperationException(
+                $"Compiled codec item size ({_codec.ItemSize}) does not match DynamicObjectBucket item size ({_dynamicBucket.ItemSize}).");
         }
-
-        return new BucketItemTypeDefinition
-        {
-            Properties = properties,
-            FixedByteArrayLengths = fixedByteArrayLengths
-        };
     }
 
     public void Add(params T[] objs)
     {
-        var bucketItems = objs.Select(ConvertToBucketItem).ToArray();
-        _dynamicBucket.Add(bucketItems);
+        if (objs.Length == 0)
+        {
+            return;
+        }
+
+        // Provision space for the objects. This method is thread-safe.
+        var indexToWrite = _dynamicBucket.ProvisionWriteSpaceAndGetStartOffset(objs.Length);
+
+        var stringCount = _codec.StringPropertyCount;
+        PersistedString[] persistedStrings;
+        if (stringCount > 0)
+        {
+            var extractStrings = _codec.ExtractStrings!;
+            var encodedStrings = new byte[objs.Length * stringCount][];
+            if (objs.Length >= Consts.Consts.ParallelSerializeThreshold)
+            {
+                Parallel.For(0, objs.Length, i => extractStrings(objs[i], encodedStrings, i * stringCount));
+            }
+            else
+            {
+                for (var i = 0; i < objs.Length; i++)
+                {
+                    extractStrings(objs[i], encodedStrings, i * stringCount);
+                }
+            }
+
+            persistedStrings = _dynamicBucket.StringRepository.BulkWriteStringContentAndGetOffsets(encodedStrings);
+        }
+        else
+        {
+            persistedStrings = Array.Empty<PersistedString>();
+        }
+
+        var itemSize = _codec.ItemSize;
+        var totalBytes = itemSize * objs.Length;
+        var rentedBuffer = ArrayPool<byte>.Shared.Rent(totalBytes);
+        try
+        {
+            var serialize = _codec.Serialize;
+            if (objs.Length >= Consts.Consts.ParallelSerializeThreshold)
+            {
+                Parallel.For(0, objs.Length, i => serialize(objs[i], rentedBuffer, itemSize * i, persistedStrings, i * stringCount));
+            }
+            else
+            {
+                try
+                {
+                    for (var i = 0; i < objs.Length; i++)
+                    {
+                        serialize(objs[i], rentedBuffer, itemSize * i, persistedStrings, i * stringCount);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    throw new AggregateException(ex);
+                }
+            }
+
+            _dynamicBucket.WriteSerializedItems(indexToWrite, rentedBuffer.AsSpan(0, totalBytes));
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rentedBuffer);
+        }
+
+        // Set the archived count as the provisioned count.
+        _dynamicBucket.SetArchivedAsProvisioned();
     }
 
     public T Read(int index)
     {
-        var bucketItem = _dynamicBucket.Read(index);
-        return ConvertToT(bucketItem);
+        var data = _dynamicBucket.ReadSerializedItem(index);
+        return _codec.Deserialize(data, 0, _dynamicBucket.StringRepository);
     }
 
     public T[] ReadBulk(int indexFrom, int take)
     {
-        var bucketItems = _dynamicBucket.ReadBulk(indexFrom, take);
-        return bucketItems.Select(ConvertToT).ToArray();
+        var data = _dynamicBucket.ReadSerializedItemsBulk(indexFrom, take);
+        if (take == 0)
+        {
+            return [];
+        }
+
+        var result = new T[take];
+        var itemSize = _codec.ItemSize;
+        var deserialize = _codec.Deserialize;
+        var stringRepository = _dynamicBucket.StringRepository;
+
+        if (take >= Consts.Consts.ParallelSerializeThreshold)
+        {
+            Parallel.For(0, take, i => result[i] = deserialize(data, itemSize * i, stringRepository));
+        }
+        else
+        {
+            try
+            {
+                for (var i = 0; i < take; i++)
+                {
+                    result[i] = deserialize(data, itemSize * i, stringRepository);
+                }
+            }
+            catch (Exception ex)
+            {
+                throw new AggregateException(ex);
+            }
+        }
+
+        return result;
     }
 
     public async Task DeleteAsync()
@@ -166,82 +199,5 @@ public class ObjectBucket<[DynamicallyAccessedMembers(DynamicallyAccessedMemberT
     public ValueTask DisposeAsync()
     {
         return _dynamicBucket.DisposeAsync();
-    }
-
-    // Conversion methods
-    private BucketItem ConvertToBucketItem(T obj)
-    {
-        var bucketItem = new BucketItem();
-        foreach (var prop in _persistedProperties)
-        {
-            var value = prop.GetValue(obj);
-            BucketItemPropertyType propertyType;
-
-            switch (Type.GetTypeCode(prop.PropertyType))
-            {
-                case TypeCode.Int32:
-                    propertyType = BucketItemPropertyType.Int32;
-                    break;
-                case TypeCode.Boolean:
-                    propertyType = BucketItemPropertyType.Boolean;
-                    break;
-                case TypeCode.String:
-                    propertyType = BucketItemPropertyType.String;
-                    break;
-                case TypeCode.DateTime:
-                    propertyType = BucketItemPropertyType.DateTime;
-                    break;
-                case TypeCode.Int64:
-                    propertyType = BucketItemPropertyType.Int64;
-                    break;
-                case TypeCode.Single:
-                    propertyType = BucketItemPropertyType.Single;
-                    break;
-                case TypeCode.Double:
-                    propertyType = BucketItemPropertyType.Double;
-                    break;
-                default:
-                    if (prop.PropertyType == typeof(TimeSpan))
-                    {
-                        propertyType = BucketItemPropertyType.TimeSpan;
-                    }
-                    else if (prop.PropertyType == typeof(Guid))
-                    {
-                        propertyType = BucketItemPropertyType.Guid;
-                    }
-                    else if (prop.PropertyType == typeof(byte[]))
-                    {
-                        propertyType = BucketItemPropertyType.FixedSizeByteArray;
-                    }
-                    else
-                    {
-                        throw new Exception($"Unsupported property type: {prop.PropertyType}");
-                    }
-
-                    break;
-            }
-
-            bucketItem.Properties[prop.Name] = new BucketItemPropertyValue
-            {
-                Value = value,
-                Type = propertyType
-            };
-        }
-
-        return bucketItem;
-    }
-
-    private T ConvertToT(BucketItem bucketItem)
-    {
-        var obj = new T();
-        foreach (var prop in _persistedProperties)
-        {
-            if (bucketItem.Properties.TryGetValue(prop.Name, out var property))
-            {
-                prop.SetValue(obj, property.Value);
-            }
-        }
-
-        return obj;
     }
 }

@@ -30,6 +30,7 @@ public class DynamicObjectBucket : IDynamicObjectBucket
 
     private readonly BucketItemTypeDefinition _itemTypeDefinition;
     private readonly int _itemSize;
+    internal int ItemSize => _itemSize;
 
     public DynamicObjectBucket(
         BucketItemTypeDefinition itemTypeDefinition,
@@ -80,15 +81,13 @@ public class DynamicObjectBucket : IDynamicObjectBucket
 
     private void SaveCount(int provisioned, int archived)
     {
-        var provisionedBytes = BitConverter.GetBytes(provisioned);
-        var archivedBytes = BitConverter.GetBytes(archived);
-        var buffer = new byte[CountMarkerSize];
-        provisionedBytes.CopyTo(buffer, 0);
-        archivedBytes.CopyTo(buffer, sizeof(int));
+        Span<byte> buffer = stackalloc byte[CountMarkerSize];
+        BitConverter.TryWriteBytes(buffer, provisioned);
+        BitConverter.TryWriteBytes(buffer[sizeof(int)..], archived);
         StructureFileAccess.WriteInFile(0, buffer);
     }
 
-    private long ProvisionWriteSpaceAndGetStartOffset(int itemsCount)
+    internal long ProvisionWriteSpaceAndGetStartOffset(int itemsCount)
     {
         long writeOffset;
         lock (_expandLengthLock)
@@ -101,13 +100,53 @@ public class DynamicObjectBucket : IDynamicObjectBucket
         return writeOffset;
     }
 
-    private void SetArchivedAsProvisioned()
+    internal void SetArchivedAsProvisioned()
     {
         lock (_expandLengthLock)
         {
             ArchivedItemsCount = SpaceProvisionedItemsCount;
             SaveCount(SpaceProvisionedItemsCount, ArchivedItemsCount);
         }
+    }
+
+    internal void WriteSerializedItems(long startItemIndex, ReadOnlySpan<byte> buffer)
+    {
+        StructureFileAccess.WriteInFile(_itemSize * startItemIndex + CountMarkerSize, buffer);
+        Interlocked.Increment(ref BulkAppendCount);
+    }
+
+    internal byte[] ReadSerializedItem(int index)
+    {
+        if (index < 0 || index >= ArchivedItemsCount)
+        {
+            throw new ArgumentOutOfRangeException(nameof(index));
+        }
+
+        var data = StructureFileAccess.ReadInFile((long)_itemSize * index + CountMarkerSize, _itemSize);
+        Interlocked.Increment(ref ReadCount);
+        return data;
+    }
+
+    internal byte[] ReadSerializedItemsBulk(int indexFrom, int take)
+    {
+        if (take < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(take));
+        }
+
+        if (indexFrom < 0 || indexFrom + take > ArchivedItemsCount)
+        {
+            throw new ArgumentOutOfRangeException(nameof(indexFrom));
+        }
+
+        if (take == 0)
+        {
+            return [];
+        }
+
+        var data = StructureFileAccess.ReadInFile((long)_itemSize * indexFrom + CountMarkerSize, _itemSize * take);
+        Interlocked.Increment(ref ReadBulkCount);
+        return data;
     }
 
     public int GetItemSize()
@@ -492,7 +531,7 @@ public class DynamicObjectBucket : IDynamicObjectBucket
             throw new ArgumentOutOfRangeException(nameof(index));
         }
 
-        var data = StructureFileAccess.ReadInFile(_itemSize * index + CountMarkerSize, _itemSize);
+        var data = StructureFileAccess.ReadInFile((long)_itemSize * index + CountMarkerSize, _itemSize);
         Interlocked.Increment(ref ReadCount);
         return DeserializeBytes(data);
     }
@@ -510,7 +549,7 @@ public class DynamicObjectBucket : IDynamicObjectBucket
         }
 
         // Load binary data from disk and deserialize them.
-        var data = StructureFileAccess.ReadInFile(_itemSize * indexFrom + CountMarkerSize, _itemSize * take);
+        var data = StructureFileAccess.ReadInFile((long)_itemSize * indexFrom + CountMarkerSize, _itemSize * take);
         var result = new BucketItem[take];
         if (take >= Consts.Consts.ParallelSerializeThreshold)
             Parallel.For(0, take, i => result[i] = DeserializeBytes(data, _itemSize * i));

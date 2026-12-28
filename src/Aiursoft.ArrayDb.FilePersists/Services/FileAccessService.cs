@@ -37,7 +37,7 @@ File access service statistics:
 * Actual Seek write events count: {SeekWriteCount}
 * Actual Seek read  events count: {SeekReadCount}
 * Expand physical file size events count: {ExpandSizeCount}
-* Current physical file size (in MB): {_currentSize / 1024 / 1024}
+* Current physical file size (in MB): {Volatile.Read(ref _currentSize) / 1024 / 1024}
 ";
         }
     }
@@ -54,11 +54,10 @@ File access service statistics:
         {
             using var fs = File.Create(path);
             fs.SetLength(initialSizeIfNotExists);
-            FillFileStream(fs, 0, initialSizeIfNotExists);
         }
 
-        _currentSize = new FileInfo(path).Length;
         _fileHandle = File.OpenHandle(path, FileMode.Open, FileAccess.ReadWrite, GetFileShare(), FileOptions.RandomAccess);
+        _currentSize = RandomAccess.GetLength(_fileHandle);
     }
 
     public void WriteInFile(long offset, byte[] data)
@@ -112,11 +111,11 @@ File access service statistics:
     {
         // For most cases, we don't need to expand the file
         // Make it true statement in if to make CPU branch prediction faster
-        if (offset + dataLength <= _currentSize) return;
+        if (offset + dataLength <= Volatile.Read(ref _currentSize)) return;
 
         lock (_expandSizeLock)
         {
-            var previousSize = _currentSize;
+            var previousSize = Volatile.Read(ref _currentSize);
             var requiredSize = offset + dataLength;
             if (requiredSize > previousSize)
             {
@@ -128,49 +127,10 @@ File access service statistics:
                     sizeToAdjust += step;
                 }
 
-                using (var fs = new FileStream(Path, FileMode.Open, FileAccess.Write, GetFileShare()))
-                {
-                    fs.SetLength(sizeToAdjust);
-                }
-
-                FillFile(_fileHandle, previousSize, sizeToAdjust);
-                _currentSize = sizeToAdjust;
+                RandomAccess.SetLength(_fileHandle, sizeToAdjust);
+                Volatile.Write(ref _currentSize, sizeToAdjust);
                 Interlocked.Increment(ref ExpandSizeCount);
             }
-        }
-    }
-
-
-    /// <summary>
-    /// Fill the file with 0 to make file system allocate the sequential space
-    ///
-    /// This method is not thread-safe. It should be called within a lock.
-    /// </summary>
-    /// <param name="handle">The safe file handle to write to</param>
-    /// <param name="start">The start position to fill</param>
-    /// <param name="end">The end position to fill</param>
-    private void FillFile(SafeFileHandle handle, long start, long end)
-    {
-        var currentOffset = start;
-        var chunkSize = (int)Math.Clamp(_initialSizeIfNotExists, 64 * 1024, 1024 * 1024);
-        var buffer = new byte[chunkSize];
-        while (currentOffset < end)
-        {
-            var toWrite = (int)Math.Min(buffer.Length, end - currentOffset);
-            RandomAccess.Write(handle, buffer.AsSpan(0, toWrite), currentOffset);
-            currentOffset += toWrite;
-        }
-    }
-
-    private void FillFileStream(FileStream fs, long start, long end)
-    {
-        fs.Seek(start, SeekOrigin.Begin);
-        var chunkSize = (int)Math.Clamp(_initialSizeIfNotExists, 64 * 1024, 1024 * 1024);
-        var buffer = new byte[chunkSize];
-        while (fs.Position < end)
-        {
-            var toWrite = (int)Math.Min(buffer.Length, end - fs.Position);
-            fs.Write(buffer, 0, toWrite);
         }
     }
 
