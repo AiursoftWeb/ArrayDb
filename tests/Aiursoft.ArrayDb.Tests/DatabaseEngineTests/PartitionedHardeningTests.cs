@@ -1,4 +1,5 @@
 using Aiursoft.ArrayDb.ObjectBucket;
+using Aiursoft.ArrayDb.ObjectBucket.Abstractions.Interfaces;
 using Aiursoft.ArrayDb.ObjectBucket.Abstractions.Models;
 using Aiursoft.ArrayDb.ObjectBucket.Dynamic;
 using Aiursoft.ArrayDb.Partitions;
@@ -402,5 +403,243 @@ public class PartitionedHardeningTests
         Assert.IsFalse(clean.RecoveredFromCrash);
         Assert.AreEqual(6, clean.Count);
         Assert.AreEqual("Safe-5", clean.Read(5).Properties["Text"].Value);
+    }
+
+    private sealed class PausingPartitionedBucket(
+        string databaseName,
+        string databaseDirectory,
+        int pausedPartitionId,
+        ManualResetEventSlim openStarted,
+        ManualResetEventSlim allowFinish,
+        int maxOpenPartitions = 16)
+        : PartitionedObjectBucket<DataWithDefaultPartition, int>(
+            databaseName,
+            databaseDirectory,
+            initialSizeIfNotExists: SmallFileSize,
+            cachePageSize: SmallPageSize,
+            maxCachedPagesCount: 4,
+            maxSleepMilliSecondsWhenCold: 10,
+            maxOpenPartitions: maxOpenPartitions)
+    {
+        public int CreateCallsForPaused;
+
+        protected override IObjectBucket<DataWithDefaultPartition> CreatePartitionBucket(
+            int partitionId,
+            string structureFilePath,
+            string stringFilePath)
+        {
+            if (partitionId == pausedPartitionId)
+            {
+                Interlocked.Increment(ref CreateCallsForPaused);
+                openStarted.Set();
+                Assert.IsTrue(allowFinish.Wait(TimeSpan.FromSeconds(10)), "Timed out waiting for cold open release.");
+            }
+
+            return base.CreatePartitionBucket(partitionId, structureFilePath, stringFilePath);
+        }
+    }
+
+    [TestMethod]
+    public async Task TestColdPartitionOpenDoesNotBlockHotPartitionAccess()
+    {
+        using var openStarted = new ManualResetEventSlim(false);
+        using var allowFinish = new ManualResetEventSlim(false);
+
+        var db = new PausingPartitionedBucket(
+            "lockfree-open-db",
+            _testPath,
+            pausedPartitionId: 99,
+            openStarted,
+            allowFinish);
+        try
+        {
+            // Warm hot partition 1 first
+            db.AddToPartition(1, new DataWithDefaultPartition { Id = 1, PartitionId = 1, Message = "hot-0" });
+
+            // Start opening cold partition 99 (will stall outside _partitionsLock)
+            var coldOpen1 = Task.Run(() => db.AddToPartition(99, new DataWithDefaultPartition { Id = 99, PartitionId = 99, Message = "cold-0" }));
+            Assert.IsTrue(openStarted.Wait(TimeSpan.FromSeconds(5)));
+
+            // Start a second concurrent caller targeting the same cold partition 99 (must singleflight)
+            var coldOpen2 = Task.Run(() => db.Count(99));
+
+            // While partition 99 is stalled inside CreatePartitionBucket, hot partition 1 must remain completely unblocked
+            for (var i = 1; i <= 200; i++)
+            {
+                db.AddToPartition(1, new DataWithDefaultPartition { Id = i + 1, PartitionId = 1, Message = $"hot-{i}" });
+                var read = db.Read(1, i);
+                Assert.AreEqual($"hot-{i}", read.Message);
+            }
+
+            // Release cold partition open and confirm singleflight ran CreatePartitionBucket exactly once
+            allowFinish.Set();
+            await Task.WhenAll(coldOpen1, coldOpen2);
+
+            Assert.AreEqual(1, Volatile.Read(ref db.CreateCallsForPaused));
+            Assert.AreEqual(201, db.Count(1));
+            Assert.AreEqual(1, db.Count(99));
+            Assert.AreEqual("cold-0", db.Read(99, 0).Message);
+        }
+        finally
+        {
+            await db.DisposeAsync();
+        }
+    }
+
+    [TestMethod]
+    public async Task TestSinglePartitionAddFastPathAndMultiPartitionBatch()
+    {
+        await using var db = new PartitionedObjectBucket<DataWithDefaultPartition, int>(
+            "fastpath-add-db",
+            _testPath,
+            initialSizeIfNotExists: SmallFileSize,
+            cachePageSize: SmallPageSize,
+            maxCachedPagesCount: 4,
+            maxOpenPartitions: 16);
+
+        // Empty batch no-op
+        db.Add();
+        db.AddToPartition(1);
+        Assert.AreEqual(0, db.PartitionsCount);
+
+        // Single-item fast path
+        db.Add(new DataWithDefaultPartition { Id = 1, PartitionId = 10, Message = "one" });
+
+        // Multi-item same-partition fast path
+        db.Add(
+            new DataWithDefaultPartition { Id = 2, PartitionId = 10, Message = "two" },
+            new DataWithDefaultPartition { Id = 3, PartitionId = 10, Message = "three" });
+
+        // Explicit AddToPartition
+        db.AddToPartition(
+            10,
+            new DataWithDefaultPartition { Id = 4, PartitionId = 10, Message = "four" },
+            new DataWithDefaultPartition { Id = 5, PartitionId = 10, Message = "five" });
+
+        // Multi-partition batch fallback
+        db.Add(
+            new DataWithDefaultPartition { Id = 6, PartitionId = 10, Message = "six" },
+            new DataWithDefaultPartition { Id = 7, PartitionId = 20, Message = "twenty-a" },
+            new DataWithDefaultPartition { Id = 8, PartitionId = 20, Message = "twenty-b" });
+
+        await db.SyncAsync();
+        Assert.AreEqual(6, db.Count(10));
+        Assert.AreEqual(2, db.Count(20));
+        Assert.AreEqual("six", db.Read(10, 5).Message);
+        Assert.AreEqual("twenty-b", db.Read(20, 1).Message);
+    }
+
+    [TestMethod]
+    public async Task TestAtomicReadRangeAndReadTail()
+    {
+        await using var db = new PartitionedObjectBucket<DataWithDefaultPartition, int>(
+            "atomic-range-db",
+            _testPath,
+            initialSizeIfNotExists: SmallFileSize,
+            cachePageSize: SmallPageSize,
+            maxCachedPagesCount: 4,
+            maxOpenPartitions: 16);
+
+        // Empty partition
+        var emptyTail = db.ReadTail(5, 10);
+        Assert.AreEqual(0, emptyTail.StartOffset);
+        Assert.AreEqual(0, emptyTail.TotalCount);
+        Assert.IsEmpty(emptyTail.Items);
+
+        var items = Enumerable.Range(0, 20)
+            .Select(i => new DataWithDefaultPartition { Id = i, PartitionId = 5, Message = $"M-{i}" })
+            .ToArray();
+        db.AddToPartition(5, items);
+
+        // Middle slice
+        var mid = db.ReadRange(5, 4, 6);
+        Assert.AreEqual(4, mid.StartOffset);
+        Assert.AreEqual(20, mid.TotalCount);
+        Assert.HasCount(6, mid.Items);
+        Assert.AreEqual("M-4", mid.Items[0].Message);
+        Assert.AreEqual("M-9", mid.Items[5].Message);
+        Assert.IsTrue(mid.Items.All(x => x.PartitionId == 5));
+
+        // Clamping: negative start/take, start beyond end
+        var neg = db.ReadRange(5, -5, 3);
+        Assert.AreEqual(0, neg.StartOffset);
+        Assert.AreEqual(20, neg.TotalCount);
+        Assert.HasCount(3, neg.Items);
+
+        var zeroTake = db.ReadRange(5, 5, 0);
+        Assert.AreEqual(5, zeroTake.StartOffset);
+        Assert.AreEqual(20, zeroTake.TotalCount);
+        Assert.IsEmpty(zeroTake.Items);
+
+        var pastEnd = db.ReadRange(5, 100, 10);
+        Assert.AreEqual(20, pastEnd.StartOffset);
+        Assert.AreEqual(20, pastEnd.TotalCount);
+        Assert.IsEmpty(pastEnd.Items);
+
+        // ReadTail: last 5, larger than count, zero
+        var tail5 = db.ReadTail(5, 5);
+        Assert.AreEqual(15, tail5.StartOffset);
+        Assert.AreEqual(20, tail5.TotalCount);
+        Assert.HasCount(5, tail5.Items);
+        Assert.AreEqual("M-15", tail5.Items[0].Message);
+        Assert.AreEqual("M-19", tail5.Items[4].Message);
+
+        var tailAll = db.ReadTail(5, 100);
+        Assert.AreEqual(0, tailAll.StartOffset);
+        Assert.AreEqual(20, tailAll.TotalCount);
+        Assert.HasCount(20, tailAll.Items);
+
+        var tailZero = db.ReadTail(5, 0);
+        Assert.AreEqual(20, tailZero.StartOffset);
+        Assert.AreEqual(20, tailZero.TotalCount);
+        Assert.IsEmpty(tailZero.Items);
+    }
+
+    [TestMethod]
+    public async Task TestDeleteAndDisposeCoordinateWithInFlightOpen()
+    {
+        // Case 1: DeletePartitionAsync waits for in-flight open, then deletes cleanly
+        using (var openStarted = new ManualResetEventSlim(false))
+        using (var allowFinish = new ManualResetEventSlim(false))
+        {
+            var db = new PausingPartitionedBucket("del-race-db", _testPath, pausedPartitionId: 99, openStarted, allowFinish);
+            try
+            {
+                var openTask = Task.Run(() => db.AddToPartition(99, new DataWithDefaultPartition { Id = 1, PartitionId = 99, Message = "temp" }));
+                Assert.IsTrue(openStarted.Wait(TimeSpan.FromSeconds(5)));
+
+                var deleteTask = db.DeletePartitionAsync(99);
+                Assert.IsFalse(deleteTask.IsCompleted);
+
+                allowFinish.Set();
+                await openTask;
+                await deleteTask;
+
+                Assert.AreEqual(0, db.PartitionsCount);
+                Assert.AreEqual(0, db.OpenPartitionsCount);
+                Assert.IsFalse(File.Exists(Path.Combine(_testPath, "del-race-db_99_structure.dat")));
+            }
+            finally
+            {
+                await db.DisposeAsync();
+            }
+        }
+
+        // Case 2: DisposeAsync waits for in-flight open and throws ObjectDisposedException cleanly in opener
+        using (var openStarted = new ManualResetEventSlim(false))
+        using (var allowFinish = new ManualResetEventSlim(false))
+        {
+            var db = new PausingPartitionedBucket("disp-race-db", _testPath, pausedPartitionId: 100, openStarted, allowFinish);
+            var openTask = Task.Run(() => db.AddToPartition(100, new DataWithDefaultPartition { Id = 1, PartitionId = 100, Message = "mid-dispose" }));
+            Assert.IsTrue(openStarted.Wait(TimeSpan.FromSeconds(5)));
+
+            var disposeTask = db.DisposeAsync().AsTask();
+            Assert.IsFalse(disposeTask.IsCompleted);
+
+            allowFinish.Set();
+            await Assert.ThrowsExactlyAsync<ObjectDisposedException>(() => openTask);
+            await disposeTask;
+            Assert.AreEqual(0, db.OpenPartitionsCount);
+        }
     }
 }
