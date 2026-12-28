@@ -137,43 +137,12 @@ public class ObjectBucket<[DynamicallyAccessedMembers(DynamicallyAccessedMemberT
 
     public T Read(int index)
     {
-        var data = _dynamicBucket.ReadSerializedItem(index);
-        return _codec.Deserialize(data, 0, _dynamicBucket.StringRepository);
+        return _dynamicBucket.ReadSerializedItem(index, _codec.Deserialize);
     }
 
     public T[] ReadBulk(int indexFrom, int take)
     {
-        var data = _dynamicBucket.ReadSerializedItemsBulk(indexFrom, take);
-        if (take == 0)
-        {
-            return [];
-        }
-
-        var result = new T[take];
-        var itemSize = _codec.ItemSize;
-        var deserialize = _codec.Deserialize;
-        var stringRepository = _dynamicBucket.StringRepository;
-
-        if (take >= Consts.Consts.ParallelSerializeThreshold)
-        {
-            Parallel.For(0, take, i => result[i] = deserialize(data, itemSize * i, stringRepository));
-        }
-        else
-        {
-            try
-            {
-                for (var i = 0; i < take; i++)
-                {
-                    result[i] = deserialize(data, itemSize * i, stringRepository);
-                }
-            }
-            catch (Exception ex)
-            {
-                throw new AggregateException(ex);
-            }
-        }
-
-        return result;
+        return _dynamicBucket.ReadSerializedItemsBulk(indexFrom, take, _codec.Deserialize);
     }
 
     public async Task DeleteAsync()
